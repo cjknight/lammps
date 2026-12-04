@@ -597,6 +597,17 @@ void FixBAOABMolblock::mb_refresh()
   mb_nbt.assign(nall, 0);
   mb_nat.assign(nall, 0);
   if (list) neighbor->build_one(list);    // occasional under molblock, see init()
+  if (mb_molcount.empty()) {
+    // atoms per molecule ID, counted once (bond topology is fixed)
+    tagint mmax = 0, mmax_all = 0;
+    for (int i = 0; i < nlocal; i++) mmax = MAX(mmax, atom->molecule[i]);
+    MPI_Allreduce(&mmax, &mmax_all, 1, MPI_LMP_TAGINT, MPI_MAX, world);
+    std::vector<int> cnt((size_t) mmax_all + 1, 0);
+    mb_molcount.assign((size_t) mmax_all + 1, 0);
+    for (int i = 0; i < nlocal; i++)
+      if (atom->molecule[i] > 0) cnt[atom->molecule[i]]++;
+    MPI_Allreduce(cnt.data(), mb_molcount.data(), (int) cnt.size(), MPI_INT, MPI_SUM, world);
+  }
   for (int i = 0; i < nlocal; i++) {
     if (!(mask[i] & groupbit)) continue;
     double xi[3] = {x[i][0], x[i][1], x[i][2]};
@@ -608,6 +619,53 @@ void FixBAOABMolblock::mb_refresh()
     probe_atom(i, xi, true, true, H, jnum, jlist, Hc, bt, Hcb, nb);
     collect_partners(H, jnum, jlist, Hc, nb, bt, Hcb, &mb_Hown[(size_t) i * 9],
                      &mb_X[(size_t) i * MBMAX * 9], &mb_tag[(size_t) i * MBMAX], mb_n[i]);
+
+    // a molecule too large to be one block is split into hydrogen clusters: each block is a heavy
+    // atom with the hydrogens bonded to it; heavy atoms without hydrogens are in no block
+    tagint imol = atom->molecule[i];
+    if ((imol <= 0) || (imol >= (tagint) mb_molcount.size()) || (mb_molcount[imol] <= MBA)) continue;
+    auto light = [&](tagint t) {
+      int j = atom->map(t);
+      if (j < 0) return false;
+      return (rmass ? rmass[j] : mass[type[j]]) < 2.5;
+    };
+    const tagint ti = atom->tag[i];
+    const bool li = (rmass ? rmass[i] : mass[type[i]]) < 2.5;
+    tagint heavy = 0;
+    if (li)
+      for (int b = 0; b < atom->num_bond[i]; b++)
+        if (!light(atom->bond_atom[i][b])) heavy = atom->bond_atom[i][b];
+    tagint *T = &mb_tag[(size_t) i * MBMAX];
+    double *X = &mb_X[(size_t) i * MBMAX * 9];
+    int nk = 0;
+    for (int p = 0; p < mb_n[i]; p++) {
+      const tagint t = T[p];
+      bool keep = false;
+      if (!li) {
+        if (light(t))
+          for (int b = 0; b < atom->num_bond[i]; b++)
+            if (atom->bond_atom[i][b] == t) keep = true;
+      } else if (heavy > 0) {
+        if (t == heavy) keep = true;
+        else if (light(t) && atom->num_angle)
+          for (int b = 0; b < atom->num_angle[i]; b++)
+            if ((atom->angle_atom2[i][b] == heavy) &&
+                (((atom->angle_atom1[i][b] == ti) && (atom->angle_atom3[i][b] == t)) ||
+                 ((atom->angle_atom3[i][b] == ti) && (atom->angle_atom1[i][b] == t))))
+              keep = true;
+      }
+      if (!keep) continue;
+      if (nk != p) {
+        T[nk] = t;
+        for (int s = 0; s < 9; s++) X[nk * 9 + s] = X[p * 9 + s];
+      }
+      nk++;
+    }
+    for (int p = nk; p < mb_n[i]; p++) {
+      T[p] = 0;
+      for (int s = 0; s < 9; s++) X[p * 9 + s] = 0.0;
+    }
+    mb_n[i] = nk;
   }
   for (int i = 0; i < nlocal; i++) {
     mb_nbt[i] = MIN(atom->num_bond[i], mb_bpa);

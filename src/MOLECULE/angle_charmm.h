@@ -35,6 +35,8 @@ class AngleCharmm : public Angle {
   void read_restart(FILE *) override;
   void write_data(FILE *) override;
   double single(int, int, int, int) override;
+  bool single_force(int, const double *, const double *, const double *, double *,
+                    double *) override;
   void *extract(const char *, int &) override;
 
  protected:

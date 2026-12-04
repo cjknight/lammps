@@ -115,6 +115,7 @@ class FixBAOABMolblock : public FixBAOABTetherBase {
   std::vector<MBMol> mbmols;              // this rank's molecule copies (rebuilt each call)
   std::vector<int> mb_aidx;               // local or ghost index of each copy's anchor atom
   std::vector<int> mb_member;
+  std::vector<int> mb_molcount;       // atoms per molecule ID (large molecules: hydrogen clusters)
   int mb_nicmax, mb_ss, mb_bpa, mb_apa, mb_commflag, mb_probe_size, mb_nmax;
   double **mb_state;                      // per atom: [0] = 1 if anchor holding state, then MBMol
   tagint *mb_anc;                         // per atom: anchor tag of its molecule (0 = none)

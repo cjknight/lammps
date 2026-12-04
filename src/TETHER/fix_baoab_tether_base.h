@@ -103,7 +103,7 @@ class FixBAOABTetherBase : public FixBAOAB {
   // generous for flexible SPC/Fw water (max 2 bonds/atom) and any small-
   // molecule system this fix is likely to see next; raise if a future
   // system needs more bonds per atom than this.
-  static constexpr int BOND_JMAX = 8;
+  static constexpr int BOND_JMAX = 64;
 
   void init_probe_kernels();
   // force on atom i if it were at xtrial (pair part over its neighbor list + bonded part);

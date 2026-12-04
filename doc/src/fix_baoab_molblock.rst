@@ -48,7 +48,13 @@ Description
 
 This fix performs Langevin dynamics with a multiple-time-step integrator for
 small, stiff, bonded molecules, such as flexible water. A molecule here is
-an atom together with its bond and angle partners, at most 5 atoms in total.
+an atom together with its bond and angle partners, at most 5 atoms in total. A
+larger molecule (more than 5 atoms, for example a peptide) is split
+automatically into hydrogen clusters: each block is one heavy atom together
+with the hydrogen atoms (mass below 2.5) bonded to it, and heavy atoms without
+hydrogens belong to no block and are advanced with the plain timestep. For
+such molecules only the X-H stretches and H-X-H bends are in the fast model,
+so the usable timestep is that of constrained-hydrogen dynamics (about 2 fs).
 At every refresh the fix assembles the full second-derivative matrix of each
 molecule from central finite-difference force probes of each atom
 (displacement *eps*, by default :math:`10^{-4}` times the neighbor skin). If

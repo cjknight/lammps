@@ -325,3 +325,53 @@ void *AngleCharmm::extract(const char *str, int &dim)
   if (strcmp(str, "theta0") == 0) return (void *) theta0;
   return nullptr;
 }
+
+/* ----------------------------------------------------------------------
+   force on atoms 1 and 3 of one angle at given positions (see Angle::single_force());
+   same math as compute(), Urey-Bradley term included; the caller supplies nearby images
+------------------------------------------------------------------------- */
+
+bool AngleCharmm::single_force(int type, const double *x1, const double *x2, const double *x3,
+                               double *f1, double *f3)
+{
+  double delx1 = x1[0] - x2[0];
+  double dely1 = x1[1] - x2[1];
+  double delz1 = x1[2] - x2[2];
+  double rsq1 = delx1 * delx1 + dely1 * dely1 + delz1 * delz1;
+  double r1 = sqrt(rsq1);
+
+  double delx2 = x3[0] - x2[0];
+  double dely2 = x3[1] - x2[1];
+  double delz2 = x3[2] - x2[2];
+  double rsq2 = delx2 * delx2 + dely2 * dely2 + delz2 * delz2;
+  double r2 = sqrt(rsq2);
+
+  double delxUB = x3[0] - x1[0];
+  double delyUB = x3[1] - x1[1];
+  double delzUB = x3[2] - x1[2];
+  double rUB = sqrt(delxUB * delxUB + delyUB * delyUB + delzUB * delzUB);
+  double forceUB = (rUB > 0.0) ? -2.0 * k_ub[type] * (rUB - r_ub[type]) / rUB : 0.0;
+
+  double c = delx1 * delx2 + dely1 * dely2 + delz1 * delz2;
+  c /= r1 * r2;
+  if (c > 1.0) c = 1.0;
+  if (c < -1.0) c = -1.0;
+
+  double s = sqrt(1.0 - c * c);
+  if (s < SMALL) s = SMALL;
+  s = 1.0 / s;
+
+  double tk = k[type] * (acos(c) - theta0[type]);
+  double a = -2.0 * tk * s;
+  double a11 = a * c / rsq1;
+  double a12 = -a / (r1 * r2);
+  double a22 = a * c / rsq2;
+
+  f1[0] = a11 * delx1 + a12 * delx2 - delxUB * forceUB;
+  f1[1] = a11 * dely1 + a12 * dely2 - delyUB * forceUB;
+  f1[2] = a11 * delz1 + a12 * delz2 - delzUB * forceUB;
+  f3[0] = a22 * delx2 + a12 * delx1 + delxUB * forceUB;
+  f3[1] = a22 * dely2 + a12 * dely1 + delyUB * forceUB;
+  f3[2] = a22 * delz2 + a12 * delz1 + delzUB * forceUB;
+  return true;
+}
