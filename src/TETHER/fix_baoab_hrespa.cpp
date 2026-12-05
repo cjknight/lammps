@@ -27,6 +27,7 @@
 #include "tokenizer.h"
 #include "update.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -193,10 +194,14 @@ double FixBAOABHRespa::memory_usage()
 
 /* ----------------------------------------------------------------------
    The harmonic inner model (see the header) is
-     F_h(x) = f_ref - K (x - x_ref),  displacements by minimum image,
+     F_h(x) = f_ref - K (x - x_ref),
    with K symmetric, cut at "cut" (atom pairs farther apart at x_ref are dropped) and the
-   acoustic sum rule restored (diagonal blocks from the off-diagonal ones), as in the Python
-   prototype (workloads/mtp-les_HfO/mts_proto/mts_levels.py, HarmonicCartesian).
+   acoustic sum rule restored exactly (diagonal blocks from the off-diagonal ones, after a
+   small antisymmetric correction of those, see finish_model()). The Python prototype
+   (workloads/mtp-les_HfO/mts_proto/mts_levels.py, HarmonicCartesian) symmetrizes the diagonal
+   instead, which leaves the sum rule slightly violated. With the exact sum rule the force
+   depends only on displacement differences, which is how harmonic_eval() computes it, so a
+   uniform drift of the whole system does not change it.
 ------------------------------------------------------------------------- */
 
 void FixBAOABHRespa::setup_model()
@@ -502,7 +507,59 @@ void FixBAOABHRespa::finish_model(std::vector<tagint> &rows, std::vector<tagint>
     S[kv.first] = s;
     S[std::make_pair(j, i)] = st;
   }
-  // diagonal: -(sum_j K_ij) symmetrized
+  // After the cut, the sum of the off-diagonal blocks of a row is not a symmetric 3x3 matrix, so
+  // no symmetric diagonal block can satisfy the sum rule exactly. Add to each K_ij the
+  // antisymmetric block a_ij = phi_i - phi_j (a_ji = a_ij^T, so K stays symmetric), with phi
+  // chosen to cancel the antisymmetric part A_i of every row sum: L phi = -A, L the Laplacian of
+  // the coupling graph, by conjugate gradients (three components: the 01, 02 and 12 elements).
+  {
+    std::vector<double> A(3 * (N + 1), 0.0), phi(3 * (N + 1), 0.0);
+    for (auto &kv : S) {
+      const std::array<double, 9> &s = kv.second;
+      double *a = &A[3 * kv.first.first];
+      a[0] += 0.5 * (s[1] - s[3]);
+      a[1] += 0.5 * (s[2] - s[6]);
+      a[2] += 0.5 * (s[5] - s[7]);
+    }
+    std::vector<double> r(A.size()), p(A.size()), q(A.size());
+    double rr = 0.0;
+    for (size_t n = 0; n < A.size(); n++) {
+      r[n] = p[n] = -A[n];
+      rr += r[n] * r[n];
+    }
+    double rr0 = rr;
+    for (int it = 0; it < 5000 && rr > 1.0e-26 * rr0; it++) {
+      std::fill(q.begin(), q.end(), 0.0);
+      for (auto &kv : S) {
+        tagint i = kv.first.first, j = kv.first.second;
+        for (int c = 0; c < 3; c++) q[3 * i + c] += p[3 * i + c] - p[3 * j + c];
+      }
+      double pq = 0.0;
+      for (size_t n = 0; n < A.size(); n++) pq += p[n] * q[n];
+      if (pq <= 0.0) break;
+      double alpha = rr / pq, rrn = 0.0;
+      for (size_t n = 0; n < A.size(); n++) {
+        phi[n] += alpha * p[n];
+        r[n] -= alpha * q[n];
+        rrn += r[n] * r[n];
+      }
+      for (size_t n = 0; n < A.size(); n++) p[n] = r[n] + (rrn / rr) * p[n];
+      rr = rrn;
+    }
+    for (auto &kv : S) {
+      tagint i = kv.first.first, j = kv.first.second;
+      std::array<double, 9> &s = kv.second;
+      double t0 = phi[3 * i] - phi[3 * j], t1 = phi[3 * i + 1] - phi[3 * j + 1],
+             t2 = phi[3 * i + 2] - phi[3 * j + 2];
+      s[1] += t0;
+      s[3] -= t0;
+      s[2] += t1;
+      s[6] -= t1;
+      s[5] += t2;
+      s[7] -= t2;
+    }
+  }
+  // diagonal: -(sum_j K_ij), symmetric up to roundoff after the correction above
   std::vector<std::array<double, 9>> D(N + 1, std::array<double, 9>{});
   for (auto &kv : S)
     for (int q = 0; q < 9; q++) D[kv.first.first][q] -= kv.second[q];
@@ -634,7 +691,7 @@ void FixBAOABHRespa::read_model(const char *file, std::vector<tagint> &rows,
 }
 
 // harmonic model m with reference forces fr (by atom ID) at the current positions, on the owned
-// atoms (ghosts must be current): out = fr - K (x - x_ref)
+// atoms (ghosts must be current): out = fr - K (x - x_ref), from displacement differences
 void FixBAOABHRespa::harmonic_eval(const HModel &m, const std::vector<double> &fr,
                                    std::vector<double> &out) const
 {
@@ -653,8 +710,13 @@ void FixBAOABHRespa::harmonic_eval(const HModel &m, const std::vector<double> &f
                    "ghost atom: either the run became unstable (atoms moved far from their "
                    "reference positions) or the ghost-atom cutoff is too small (comm_modify "
                    "cutoff)", t, ti);
-      double d[3] = {x[j][0] - xref[3 * t], x[j][1] - xref[3 * t + 1],
-                     x[j][2] - xref[3 * t + 2]};
+      // displacement of atom t relative to that of atom ti: the rows of K sum to zero, so
+      // sum_j K_ij d_j = sum_j K_ij (d_j - d_i), and the differences stay small when the whole
+      // system drifts (e.g. under a Langevin thermostat), where x - x_ref itself would pass
+      // half a box length and break the minimum image
+      double d[3] = {(x[j][0] - x[i][0]) - (xref[3 * t] - xref[3 * ti]),
+                     (x[j][1] - x[i][1]) - (xref[3 * t + 1] - xref[3 * ti + 1]),
+                     (x[j][2] - x[i][2]) - (xref[3 * t + 2] - xref[3 * ti + 2])};
       domain->minimum_image(FLERR, d);
       const double *Kb = &m.K[9 * k];
       for (int a = 0; a < 3; a++) fi[a] -= Kb[3 * a] * d[0] + Kb[3 * a + 1] * d[1] + Kb[3 * a + 2] * d[2];

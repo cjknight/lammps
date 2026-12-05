@@ -70,7 +70,10 @@ harmonic model of the complete force field,
 
    \mathbf{F}_h(\mathbf{x}) = \mathbf{f}_\text{ref} - \mathbf{K}\,(\mathbf{x} - \mathbf{x}_\text{ref}) ,
 
-where displacements are taken by the minimum-image convention.  Each
+evaluated from displacement differences between coupled atoms (by the
+minimum-image convention), so that a uniform drift of the whole system,
+as a Langevin thermostat produces over a long run, does not change it.
+Each
 timestep starts and ends with a half kick by the difference between the
 full force and :math:`\mathbf{F}_h`; in between, *inner* velocity Verlet
 substeps integrate the atoms under :math:`\mathbf{F}_h` alone.  The
@@ -89,8 +92,9 @@ run from the current configuration: :math:`\mathbf{x}_\text{ref}` and
 Angstrom).  It is usually best to minimize the energy first.  Blocks of
 :math:`\mathbf{K}` coupling atoms farther apart than *cut* at
 :math:`\mathbf{x}_\text{ref}` are dropped, :math:`\mathbf{K}` is made
-symmetric, and the diagonal blocks are set so that a rigid translation
-costs no force.  *write* saves the model in a text file that *read* can
+symmetric, and the blocks are adjusted (the off-diagonal ones by a small
+antisymmetric correction, then the diagonal ones) so that a rigid
+translation costs exactly no force.  *write* saves the model in a text file that *read* can
 use for later runs; the model is kept for all subsequent runs in the
 same input.  The file lists the number of atoms and of 3x3 blocks, one
 line per atom with its ID, reference position and force, and one line
