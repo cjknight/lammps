@@ -16,7 +16,7 @@ Syntax
 * damp = damping parameter (time units)
 * seed = random number seed (positive integer)
 * the *theta* and *refresh* keywords must be given
-* keyword = *theta* or *refresh* or *heff_samples* or *gamma_soft* or *eps* or *inner* or *verbose*
+* keyword = *theta* or *refresh* or *heff_samples* or *gamma_soft* or *eps* or *inner* or *bonds* or *verbose*
 
   .. parsed-literal::
 
@@ -31,6 +31,9 @@ Syntax
        *eps* value = finite-difference displacement (distance units), must be > 0
        *inner* value = number of inner substeps per timestep, must be >= 0
          (0 selects the number automatically)
+       *bonds* value = *data* or *detect*
+         *data* = use the bonds and angles of the data file
+         *detect* = find the bonds and angles from the measured second derivatives
        *verbose* value = *yes* or *no*
 
 Examples
@@ -60,7 +63,26 @@ once, at the first refresh, from the forces on the atoms. For these
 molecules the force constants are measured once at the first refresh when
 *heff_samples* is larger than 0, and at every refresh otherwise. The inner
 substeps of large molecules exchange atom displacements between processors
-once per substep.
+once per substep. A term whose bond length or angle moves more than 10
+thermal amplitudes from its reference value is dropped from the fast model
+until a later refresh measures it again.
+
+The *bonds* keyword selects where the bonds and angles come from. With
+*data* they are those of the data file. With *detect* they are found at
+each refresh from the same force probes, which is needed for potentials
+that do not define bonds, such as machine-learned potentials. The default
+is *data* if the system has bonds and *detect* otherwise. In *detect* mode
+the stretch stiffness of every pair of nearby atoms is measured, and a pair
+is taken as a bond if (1) its own vibration is faster than the *theta*
+threshold allows, (2) it is at least 0.4 times as stiff as the stiffest pair
+of the less stiffly bound of its two atoms, and (3) its two atoms are not
+connected by a chain of one, two, or three other pairs that are each more
+than twice as stiff. Angles are all pairs of bonds that share an atom. If
+the system also has a bond list, the detected bonds are compared with it in
+the log when *verbose* is *yes*. A close contact between two molecules can
+occasionally pass these tests; such a term is removed by the rule of the
+previous paragraph once the two atoms move apart. With *heff_samples*
+larger than 0 the bonds are detected once, at the first refresh.
 At every refresh the fix assembles the full second-derivative matrix of each
 molecule from central finite-difference force probes of each atom
 (displacement *eps*, by default :math:`10^{-4}` times the neighbor skin). If

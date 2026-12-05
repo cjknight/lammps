@@ -52,7 +52,7 @@ using namespace FixConst;
 /* ---------------------------------------------------------------------- */
 
 FixBAOABMolblock::FixBAOABMolblock(LAMMPS *lmp, int narg, char **arg) :
-    FixBAOABTetherBase(lmp, narg, arg, "Fix baoab/molblock"), mb_state(nullptr), mb_anc(nullptr), mb_term(nullptr)
+    FixBAOABTetherBase(lmp, narg, arg, "Fix baoab/molblock"), mb_state(nullptr), mb_anc(nullptr), mb_term(nullptr), mb_topo(nullptr)
 {
   theta = -1.0;
   refresh_every = -1;
@@ -66,7 +66,9 @@ FixBAOABMolblock::FixBAOABMolblock(LAMMPS *lmp, int narg, char **arg) :
   mb_last_refresh = -1;
   mb_step = 0;
   mb_nicmax = mb_ss = mb_bpa = mb_apa = mb_commflag = mb_probe_size = mb_nmax = 0;
-  mb_ts = mb_anybig = mb_anchored = 0;
+  mb_ts = mb_anybig = mb_anchored = mb_tw = mb_sized = 0;
+  mb_detect = -1;
+  mb_ndrop = 0;
   mb_wbig = 0.0;
 
   int iarg = 7;
@@ -102,6 +104,12 @@ FixBAOABMolblock::FixBAOABMolblock(LAMMPS *lmp, int narg, char **arg) :
       mb_inner_user = utils::inumeric(FLERR, arg[iarg + 1], false, lmp);
       if (mb_inner_user < 0) error->all(FLERR, iarg + 1, "Fix baoab/molblock inner must be >= 0");
       iarg += 2;
+    } else if (strcmp(arg[iarg], "bonds") == 0) {
+      if (iarg + 2 > narg) utils::missing_cmd_args(FLERR, "fix baoab/molblock bonds", error);
+      if (strcmp(arg[iarg + 1], "data") == 0) mb_detect = 0;
+      else if (strcmp(arg[iarg + 1], "detect") == 0) mb_detect = 1;
+      else error->all(FLERR, iarg + 1, "Fix baoab/molblock bonds must be data or detect");
+      iarg += 2;
     } else if (strcmp(arg[iarg], "verbose") == 0) {
       if (iarg + 2 > narg) utils::missing_cmd_args(FLERR, "fix baoab/molblock verbose", error);
       mb_verbose = utils::logical(FLERR, arg[iarg + 1], false, lmp);
@@ -112,30 +120,37 @@ FixBAOABMolblock::FixBAOABMolblock(LAMMPS *lmp, int narg, char **arg) :
   }
   if (theta <= 0.0) error->all(FLERR, "Fix baoab/molblock theta must be given and > 0");
   if (refresh_every <= 0) error->all(FLERR, "Fix baoab/molblock refresh must be given and > 0");
-  if (atom->molecular != Atom::MOLECULAR)
-    error->all(FLERR, "Fix baoab/molblock requires a molecular atom style with bonds");
+  // bonds and angles: those of the data file if it has any, else detected from the probes
+  const bool has_bonds = (atom->molecular == Atom::MOLECULAR) && (atom->nbonds > 0);
+  if (mb_detect < 0) mb_detect = has_bonds ? 0 : 1;
+  if (!mb_detect && !has_bonds)
+    error->all(FLERR, "Fix baoab/molblock bonds data requires a system with bonds");
 
   // molblock per-atom molecule state, sized for the largest set of bonds and angles any one atom
   // takes part in, counting each angle twice (a near-linear angle becomes two bend coordinates; a
-  // molecule with more is rejected at its first refresh)
+  // molecule with more is rejected at its first refresh). With detected bonds: for the largest
+  // molecule allowed, until the first detection
   {
     int nicmax = 0;
-    for (int i = 0; i < atom->nlocal; i++) {
-      int n = atom->num_bond ? atom->num_bond[i] : 0;
-      if (atom->num_angle) n += 2 * atom->num_angle[i];
-      nicmax = MAX(nicmax, n);
-    }
+    if (!mb_detect)
+      for (int i = 0; i < atom->nlocal; i++) {
+        int n = atom->num_bond ? atom->num_bond[i] : 0;
+        if (atom->num_angle) n += 2 * atom->num_angle[i];
+        nicmax = MAX(nicmax, n);
+      }
     MPI_Allreduce(&nicmax, &mb_nicmax, 1, MPI_INT, MPI_MAX, world);
     mb_nicmax = MAX(1, MIN(mb_nicmax, MBN));
+    if (mb_detect) mb_nicmax = MBN;
     mb_ss = 1 + 8 + 2 * MBA + 8 * mb_nicmax + 6 * mb_nicmax * mb_nicmax;
-    mb_bpa = MAX(1, atom->bond_per_atom);
-    mb_apa = atom->num_angle ? MAX(1, atom->angle_per_atom) : 0;
+    mb_bpa = mb_detect ? MBDB : MAX(1, atom->bond_per_atom);
+    mb_apa = mb_detect ? MBDA : (atom->num_angle ? MAX(1, atom->angle_per_atom) : 0);
     const int MBMAX = MOLPART;
-    mb_probe_size = 9 + MBMAX * 10 + 1 + 1 + mb_bpa + 1 + 3 * mb_apa;
+    mb_probe_size = 9 + MBMAX * 11 + 1 + 1 + mb_bpa + 1 + 3 * mb_apa;
     comm_forward = MAX(comm_forward, MAX(6, mb_probe_size));
     comm_border = mb_ss;
     mb_ts = 1 + 2 * (mb_bpa + mb_apa);
-    maxexchange += 1 + mb_ss + mb_ts;
+    mb_tw = 3 + mb_bpa + 3 * mb_apa;
+    maxexchange += 1 + mb_ss + mb_ts + mb_tw;
   }
 
   FixBAOABMolblock::grow_arrays(atom->nmax);
@@ -153,6 +168,7 @@ FixBAOABMolblock::~FixBAOABMolblock()
   memory->destroy(mb_state);
   memory->destroy(mb_anc);
   memory->destroy(mb_term);
+  memory->destroy(mb_topo);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -221,10 +237,12 @@ void FixBAOABMolblock::grow_arrays(int nmax)
   memory->grow(mb_state, nmax, mb_ss, "baoab/molblock:mb_state");
   memory->grow(mb_anc, nmax, "baoab/molblock:mb_anc");
   memory->grow(mb_term, nmax, mb_ts, "baoab/molblock:mb_term");
+  memory->grow(mb_topo, nmax, mb_tw, "baoab/molblock:mb_topo");
   for (int i = mb_nmax; i < nmax; i++) {
     mb_state[i][0] = 0.0;
     mb_anc[i] = 0;
     for (int k = 0; k < mb_ts; k++) mb_term[i][k] = 0.0;
+    for (int k = 0; k < mb_tw; k++) mb_topo[i][k] = 0;
   }
   mb_nmax = MAX(mb_nmax, nmax);
 }
@@ -235,6 +253,7 @@ void FixBAOABMolblock::copy_arrays(int i, int j, int /*delflag*/)
 {
   mb_anc[j] = mb_anc[i];
   for (int k = 0; k < mb_ts; k++) mb_term[j][k] = mb_term[i][k];
+  for (int k = 0; k < mb_tw; k++) mb_topo[j][k] = mb_topo[i][k];
   if (mb_state[i][0] != 0.0)
     for (int k = 0; k < mb_ss; k++) mb_state[j][k] = mb_state[i][k];
   else
@@ -252,6 +271,7 @@ int FixBAOABMolblock::pack_exchange(int i, double *buf)
   else
     buf[m++] = 0.0;
   for (int k = 0; k < mb_ts; k++) buf[m++] = mb_term[i][k];
+  for (int k = 0; k < mb_tw; k++) buf[m++] = ubuf(mb_topo[i][k]).d;
   return m;
 }
 
@@ -265,6 +285,7 @@ int FixBAOABMolblock::unpack_exchange(int nlocal, double *buf)
   if (mb_state[nlocal][0] != 0.0)
     for (int k = 1; k < mb_ss; k++) mb_state[nlocal][k] = buf[m++];
   for (int k = 0; k < mb_ts; k++) mb_term[nlocal][k] = buf[m++];
+  for (int k = 0; k < mb_tw; k++) mb_topo[nlocal][k] = (tagint) ubuf(buf[m++]).i;
   return m;
 }
 
@@ -291,6 +312,16 @@ int FixBAOABMolblock::pack_forward_comm(int n, int *list, double *buf, int /*pbc
     }
     return m;
   }
+  if (mb_commflag == 5) {
+    for (int i = 0; i < n; i++) {
+      int j = list[i];
+      buf[m++] = mb_nbt[j];
+      for (int k = 0; k < mb_bpa; k++) buf[m++] = ubuf(mb_btop[(size_t) j * mb_bpa + k]).d;
+      buf[m++] = mb_nat[j];
+      for (int k = 0; k < 3 * mb_apa; k++) buf[m++] = ubuf(mb_atop[(size_t) j * 3 * mb_apa + k]).d;
+    }
+    return m;
+  }
   if (mb_commflag == 2) {
     const int MBMAX = MOLPART;
     for (int i = 0; i < n; i++) {
@@ -298,6 +329,7 @@ int FixBAOABMolblock::pack_forward_comm(int n, int *list, double *buf, int /*pbc
       for (int k = 0; k < 9; k++) buf[m++] = mb_Hown[(size_t) j * 9 + k];
       for (int k = 0; k < MBMAX * 9; k++) buf[m++] = mb_X[(size_t) j * MBMAX * 9 + k];
       for (int k = 0; k < MBMAX; k++) buf[m++] = ubuf(mb_tag[(size_t) j * MBMAX + k]).d;
+      for (int k = 0; k < MBMAX; k++) buf[m++] = mb_K[(size_t) j * MBMAX + k];
       buf[m++] = mb_n[j];
       buf[m++] = mb_nbt[j];
       for (int k = 0; k < mb_bpa; k++) buf[m++] = ubuf(mb_btop[(size_t) j * mb_bpa + k]).d;
@@ -335,12 +367,23 @@ void FixBAOABMolblock::unpack_forward_comm(int n, int first, double *buf)
       }
     return;
   }
+  if (mb_commflag == 5) {
+    for (int i = first; i < last; i++) {
+      mb_nbt[i] = (int) buf[m++];
+      for (int k = 0; k < mb_bpa; k++) mb_btop[(size_t) i * mb_bpa + k] = (tagint) ubuf(buf[m++]).i;
+      mb_nat[i] = (int) buf[m++];
+      for (int k = 0; k < 3 * mb_apa; k++)
+        mb_atop[(size_t) i * 3 * mb_apa + k] = (tagint) ubuf(buf[m++]).i;
+    }
+    return;
+  }
   if (mb_commflag == 2) {
     const int MBMAX = MOLPART;
     for (int i = first; i < last; i++) {
       for (int k = 0; k < 9; k++) mb_Hown[(size_t) i * 9 + k] = buf[m++];
       for (int k = 0; k < MBMAX * 9; k++) mb_X[(size_t) i * MBMAX * 9 + k] = buf[m++];
       for (int k = 0; k < MBMAX; k++) mb_tag[(size_t) i * MBMAX + k] = (tagint) ubuf(buf[m++]).i;
+      for (int k = 0; k < MBMAX; k++) mb_K[(size_t) i * MBMAX + k] = buf[m++];
       mb_n[i] = (int) buf[m++];
       mb_nbt[i] = (int) buf[m++];
       for (int k = 0; k < mb_bpa; k++) mb_btop[(size_t) i * mb_bpa + k] = (tagint) ubuf(buf[m++]).i;
@@ -627,17 +670,7 @@ void FixBAOABMolblock::mb_refresh()
   mb_nbt.assign(nall, 0);
   mb_nat.assign(nall, 0);
   if (list) neighbor->build_one(list);    // occasional under molblock, see init()
-  if (mb_molcount.empty()) {
-    // atoms per molecule ID, counted once (bond topology is fixed)
-    tagint mmax = 0, mmax_all = 0;
-    for (int i = 0; i < nlocal; i++) mmax = MAX(mmax, atom->molecule[i]);
-    MPI_Allreduce(&mmax, &mmax_all, 1, MPI_LMP_TAGINT, MPI_MAX, world);
-    std::vector<int> cnt((size_t) mmax_all + 1, 0);
-    mb_molcount.assign((size_t) mmax_all + 1, 0);
-    for (int i = 0; i < nlocal; i++)
-      if (atom->molecule[i] > 0) cnt[atom->molecule[i]]++;
-    MPI_Allreduce(cnt.data(), mb_molcount.data(), (int) cnt.size(), MPI_INT, MPI_SUM, world);
-  }
+  mb_K.assign((size_t) nall * MBMAX, 0.0);
   for (int i = 0; i < nlocal; i++) {
     if (!(mask[i] & groupbit)) continue;
     double xi[3] = {x[i][0], x[i][1], x[i][2]};
@@ -647,25 +680,31 @@ void FixBAOABMolblock::mb_refresh()
     std::vector<double> Hc, Hcb;
     std::vector<tagint> bt;
     probe_atom(i, xi, true, true, H, jnum, jlist, Hc, bt, Hcb, nb);
-    collect_partners(H, jnum, jlist, Hc, nb, bt, Hcb, &mb_Hown[(size_t) i * 9],
-                     &mb_X[(size_t) i * MBMAX * 9], &mb_tag[(size_t) i * MBMAX], mb_n[i]);
+    if (mb_detect)
+      mb_candidates(i, H, jnum, jlist, Hc, nb, bt, Hcb);
+    else
+      collect_partners(H, jnum, jlist, Hc, nb, bt, Hcb, &mb_Hown[(size_t) i * 9],
+                       &mb_X[(size_t) i * MBMAX * 9], &mb_tag[(size_t) i * MBMAX], mb_n[i]);
   }
-  for (int i = 0; i < nlocal; i++) {
-    mb_nbt[i] = MIN(atom->num_bond[i], mb_bpa);
-    for (int b = 0; b < mb_nbt[i]; b++) mb_btop[(size_t) i * mb_bpa + b] = atom->bond_atom[i][b];
-    if (mb_apa) {
-      mb_nat[i] = MIN(atom->num_angle[i], mb_apa);
-      for (int b = 0; b < mb_nat[i]; b++) {
-        tagint *t = &mb_atop[(size_t) i * 3 * mb_apa + 3 * b];
-        t[0] = atom->angle_atom1[i][b];
-        t[1] = atom->angle_atom2[i][b];
-        t[2] = atom->angle_atom3[i][b];
+  if (!mb_detect)
+    for (int i = 0; i < nlocal; i++) {
+      mb_nbt[i] = MIN(atom->num_bond[i], mb_bpa);
+      for (int b = 0; b < mb_nbt[i]; b++) mb_btop[(size_t) i * mb_bpa + b] = atom->bond_atom[i][b];
+      if (mb_apa) {
+        mb_nat[i] = MIN(atom->num_angle[i], mb_apa);
+        for (int b = 0; b < mb_nat[i]; b++) {
+          tagint *t = &mb_atop[(size_t) i * 3 * mb_apa + 3 * b];
+          t[0] = atom->angle_atom1[i][b];
+          t[1] = atom->angle_atom2[i][b];
+          t[2] = atom->angle_atom3[i][b];
+        }
       }
     }
-  }
   mb_commflag = 2;
   comm->forward_comm(this, mb_probe_size);
   mb_commflag = 0;
+  if (mb_detect) mb_detect_topology();
+  mb_classify();
 
   std::vector<MBMol> mbold;
   mbold.swap(mbmols);
@@ -901,6 +940,303 @@ void FixBAOABMolblock::mb_refresh()
 }
 
 /* ----------------------------------------------------------------------
+   bonds detect: the bonds and angles are not read from the data file but found from the
+   measured second derivatives, for force fields that have no list of bonds (machine-learned
+   potentials). The stretch stiffness of a pair of atoms is K = e^T (dF_j/dx_i) e, e the unit
+   vector between them. mb_candidates() keeps, for each atom, the MOLPART stiffest pairs of its
+   probe. mb_detect_topology() then calls a pair a bond if
+   1. its own vibration is fast, omega*dt > theta with omega^2 = K (1/m_i + 1/m_j);
+   2. it is at least 0.4 times as stiff as the stiffest pair of the less stiffly bound of its two
+      atoms. Close contacts between molecules reach 0.1 to 0.3 (two water oxygens at 2.7 A against
+      their O-H bonds), the bonds of a peptide are at 0.7 or more, and a single bond between two
+      atoms that both carry stiffer bonds is at about 0.5;
+   3. its atoms are not joined by a chain of one, two or three other pairs that are all more
+      than twice as stiff (two atoms bonded to the same atom, or the ends of three bonds in a
+      row, are tied to each other through those bonds, not by a bond of their own).
+   Angles are the pairs of bonds that share an atom. On a peptide with a classical force field
+   the rule returns exactly the bonds of the data file (85 of 85, none extra).
+------------------------------------------------------------------------- */
+
+void FixBAOABMolblock::mb_candidates(int i, const double (*H)[3], int jnum, const int *jlist,
+                                     const std::vector<double> &Hc, int nb,
+                                     const std::vector<tagint> &bt, const std::vector<double> &Hcb)
+{
+  const int MBMAX = MOLPART;
+  double **x = atom->x;
+  tagint *tag = atom->tag;
+  for (int a = 0; a < 3; a++)
+    for (int b = 0; b < 3; b++) mb_Hown[(size_t) i * 9 + 3 * a + b] = 0.5 * (H[a][b] + H[b][a]);
+
+  // force columns of all atoms the probe reached, bonded and pairwise parts added per atom ID
+  std::unordered_map<tagint, int> slot;
+  std::vector<tagint> tg;
+  std::vector<double> X;
+  auto add = [&](tagint t, const double *col) {
+    if (t == tag[i]) return;
+    auto it = slot.find(t);
+    int p;
+    if (it == slot.end()) {
+      p = (int) tg.size();
+      slot[t] = p;
+      tg.push_back(t);
+      X.resize(X.size() + 9, 0.0);
+    } else {
+      p = it->second;
+    }
+    for (int s = 0; s < 9; s++) X[(size_t) p * 9 + s] += col[s];
+  };
+  for (int k = 0; k < nb; k++) add(bt[k], &Hcb[(size_t) k * 9]);
+  for (int k = 0; k < jnum; k++) add(tag[jlist[k] & NEIGHMASK], &Hc[(size_t) k * 9]);
+
+  std::vector<std::pair<double, int>> order;
+  for (int p = 0; p < (int) tg.size(); p++) {
+    int j = atom->map(tg[p]);
+    if (j < 0) continue;
+    j = domain->closest_image(i, j);
+    double e[3], r = 0.0;
+    for (int c = 0; c < 3; c++) {
+      e[c] = x[i][c] - x[j][c];
+      r += e[c] * e[c];
+    }
+    r = sqrt(r);
+    double K = 0.0;
+    for (int a = 0; a < 3; a++)
+      for (int b = 0; b < 3; b++) K += e[a] * X[(size_t) p * 9 + 3 * a + b] * e[b];
+    K /= r * r;
+    if (K > 0.0) order.emplace_back(-K, p);
+  }
+  std::sort(order.begin(), order.end());
+  int np = MIN((int) order.size(), MBMAX);
+  for (int q = 0; q < np; q++) {
+    int p = order[q].second;
+    mb_tag[(size_t) i * MBMAX + q] = tg[p];
+    mb_K[(size_t) i * MBMAX + q] = -order[q].first;
+    for (int s = 0; s < 9; s++) mb_X[((size_t) i * MBMAX + q) * 9 + s] = X[(size_t) p * 9 + s];
+  }
+  mb_n[i] = np;
+}
+
+void FixBAOABMolblock::mb_detect_topology()
+{
+  const int MBMAX = MOLPART;
+  int nlocal = atom->nlocal;
+  int *mask = atom->mask;
+  double *mass = atom->mass;
+  double *rmass = atom->rmass;
+  int *type = atom->type;
+  tagint *tag = atom->tag;
+  double conv = sqrt(force->ftm2v), dt = update->dt;
+
+  // stiffness of the pair (a, b) as measured from a; from both sides (negative: not a candidate
+  // of both); the stiffest pair of a
+  auto kone = [&](int a, tagint tb) {
+    for (int p = 0; p < mb_n[a]; p++)
+      if (mb_tag[(size_t) a * MBMAX + p] == tb) return mb_K[(size_t) a * MBMAX + p];
+    return -1.0;
+  };
+  auto kpair = [&](int a, int b) {
+    double ka = kone(a, tag[b]), kb = kone(b, tag[a]);
+    return ((ka < 0.0) || (kb < 0.0)) ? -1.0 : 0.5 * (ka + kb);
+  };
+  auto kmax = [&](int a) { return (mb_n[a] > 0) ? mb_K[(size_t) a * MBMAX] : 0.0; };
+
+  // with a bond list in the data file as well: how the detected bonds compare with it
+  const bool check = (atom->molecular == Atom::MOLECULAR) && (atom->nbonds > 0);
+  auto listed = [&](int i, tagint t) {
+    for (int b = 0; b < atom->num_bond[i]; b++)
+      if (atom->bond_atom[i][b] == t) return true;
+    return false;
+  };
+  bigint nbond = 0, nbond_all, cmp[2] = {0, 0}, cmp_all[2];    // not in the data file, not detected
+  for (int i = 0; i < nlocal; i++) {
+    if (!(mask[i] & groupbit)) continue;
+    double mi = rmass ? rmass[i] : mass[type[i]];
+    for (int p = 0; p < mb_n[i]; p++) {
+      int j = atom->map(mb_tag[(size_t) i * MBMAX + p]);
+      if (j < 0) continue;
+      double k = kpair(i, j);
+      if (k <= 0.0) continue;
+      double mj = rmass ? rmass[j] : mass[type[j]];
+      if (sqrt(k * (1.0 / mi + 1.0 / mj)) * conv * dt <= theta) continue;
+      if (k < 0.4 * MIN(kmax(i), kmax(j))) continue;
+      const double s = 2.0 * k;
+      bool chain = false;
+      for (int pa = 0; (pa < mb_n[i]) && !chain; pa++) {
+        int a = atom->map(mb_tag[(size_t) i * MBMAX + pa]);
+        if ((a < 0) || (tag[a] == tag[j]) || (kpair(i, a) <= s)) continue;
+        if (kpair(a, j) > s) chain = true;
+        for (int pb = 0; (pb < mb_n[a]) && !chain; pb++) {
+          int b = atom->map(mb_tag[(size_t) a * MBMAX + pb]);
+          if ((b < 0) || (tag[b] == tag[i]) || (tag[b] == tag[j])) continue;
+          if ((kpair(a, b) > s) && (kpair(b, j) > s)) chain = true;
+        }
+      }
+      if (chain) continue;
+      if (mb_nbt[i] >= mb_bpa)
+        error->one(FLERR, "Fix baoab/molblock: more than {} bonds detected on atom ID {}", mb_bpa,
+                   tag[i]);
+      mb_btop[(size_t) i * mb_bpa + mb_nbt[i]++] = tag[j];
+      if (tag[i] < tag[j]) {
+        nbond++;
+        if (check && !listed(i, tag[j])) cmp[0]++;
+      }
+    }
+    if (check)
+      for (int b = 0; b < atom->num_bond[i]; b++) {
+        tagint t = atom->bond_atom[i][b];
+        if (tag[i] > t) continue;
+        bool found = false;
+        for (int q = 0; q < mb_nbt[i]; q++)
+          if (mb_btop[(size_t) i * mb_bpa + q] == t) found = true;
+        if (!found) cmp[1]++;
+      }
+  }
+  mb_commflag = 5;
+  comm->forward_comm(this, 2 + mb_bpa + 3 * mb_apa);
+  mb_commflag = 0;
+
+  // angles: every pair of bonds that share an atom, listed with each of the three atoms
+  bigint nangle = 0, nangle_all;
+  int nicmax = 0;
+  for (int i = 0; i < nlocal; i++) {
+    if (!(mask[i] & groupbit)) continue;
+    auto addangle = [&](tagint t1, tagint t2, tagint t3) {
+      if (mb_nat[i] >= mb_apa)
+        error->one(FLERR, "Fix baoab/molblock: more than {} angles detected on atom ID {}", mb_apa,
+                   tag[i]);
+      tagint *t = &mb_atop[(size_t) i * 3 * mb_apa + 3 * mb_nat[i]++];
+      t[0] = t1;
+      t[1] = t2;
+      t[2] = t3;
+    };
+    const tagint *bi = &mb_btop[(size_t) i * mb_bpa];
+    for (int b1 = 0; b1 < mb_nbt[i]; b1++)
+      for (int b2 = b1 + 1; b2 < mb_nbt[i]; b2++) {
+        addangle(bi[b1], tag[i], bi[b2]);
+        if ((tag[i] < bi[b1]) && (tag[i] < bi[b2])) nangle++;
+      }
+    for (int b1 = 0; b1 < mb_nbt[i]; b1++) {
+      int a = atom->map(bi[b1]);
+      if (a < 0) continue;
+      for (int b2 = 0; b2 < mb_nbt[a]; b2++) {
+        tagint tk = mb_btop[(size_t) a * mb_bpa + b2];
+        if (tk == tag[i]) continue;
+        addangle(tag[i], bi[b1], tk);
+        if ((tag[i] < bi[b1]) && (tag[i] < tk)) nangle++;
+      }
+    }
+    nicmax = MAX(nicmax, mb_nbt[i] + 2 * mb_nat[i]);
+
+    // partners of the atom from here on: its bond and angle partners, as with a bond list
+    tagint T[MOLPART];
+    double Xn[MOLPART * 9], Kn[MOLPART];
+    int np = 0;
+    auto partner = [&](tagint t) {
+      if (t == tag[i]) return;
+      for (int q = 0; q < np; q++)
+        if (T[q] == t) return;
+      if (np >= MBMAX) return;
+      T[np] = t;
+      Kn[np] = 0.0;
+      for (int s = 0; s < 9; s++) Xn[np * 9 + s] = 0.0;
+      for (int p = 0; p < mb_n[i]; p++)
+        if (mb_tag[(size_t) i * MBMAX + p] == t) {
+          Kn[np] = mb_K[(size_t) i * MBMAX + p];
+          for (int s = 0; s < 9; s++) Xn[np * 9 + s] = mb_X[((size_t) i * MBMAX + p) * 9 + s];
+        }
+      np++;
+    };
+    for (int b = 0; b < mb_nbt[i]; b++) partner(bi[b]);
+    for (int b = 0; b < 3 * mb_nat[i]; b++) partner(mb_atop[(size_t) i * 3 * mb_apa + b]);
+    for (int q = 0; q < MBMAX; q++) {
+      mb_tag[(size_t) i * MBMAX + q] = (q < np) ? T[q] : 0;
+      mb_K[(size_t) i * MBMAX + q] = (q < np) ? Kn[q] : 0.0;
+      for (int s = 0; s < 9; s++) mb_X[((size_t) i * MBMAX + q) * 9 + s] = (q < np) ? Xn[q * 9 + s] : 0.0;
+    }
+    mb_n[i] = np;
+  }
+  mb_commflag = 2;
+  comm->forward_comm(this, mb_probe_size);
+  mb_commflag = 0;
+
+  MPI_Allreduce(&nbond, &nbond_all, 1, MPI_LMP_BIGINT, MPI_SUM, world);
+  MPI_Allreduce(&nangle, &nangle_all, 1, MPI_LMP_BIGINT, MPI_SUM, world);
+  if (!mb_sized) {
+    // the molecule state was sized for the largest molecule allowed: now for the largest found
+    int nicall;
+    MPI_Allreduce(&nicmax, &nicall, 1, MPI_INT, MPI_MAX, world);
+    mb_nicmax = MAX(1, MIN(nicall, MBN));
+    mb_ss = 1 + 8 + 2 * MBA + 8 * mb_nicmax + 6 * mb_nicmax * mb_nicmax;
+    mb_sized = 1;
+  }
+  if (mb_verbose && (comm->me == 0))
+    utils::logmesg(lmp, "MOLBLOCK bonds detected step {}: {} bonds, {} angles\n", mb_step, nbond_all,
+                   nangle_all);
+  if (check) {
+    MPI_Allreduce(cmp, cmp_all, 2, MPI_LMP_BIGINT, MPI_SUM, world);
+    if (mb_verbose && (comm->me == 0))
+      utils::logmesg(lmp, "MOLBLOCK bonds detected against the data file ({} bonds): {} not in the "
+                     "file, {} of the file not detected\n", atom->nbonds, cmp_all[0], cmp_all[1]);
+  }
+}
+
+// size class of each owned atom's molecule (the atoms reached from it along bonds: more than MBA
+// or not) and its bonds and angles, kept with the atom until the next refresh
+void FixBAOABMolblock::mb_classify()
+{
+  int nlocal = atom->nlocal;
+  int *mask = atom->mask;
+  for (int i = 0; i < nlocal; i++) {
+    tagint *T = mb_topo[i];
+    // the terms of the atom (large molecules) keep their constants and reference values through a
+    // refresh: matched by their atoms, since a new detection can list them in another order
+    std::vector<tagint> Told(T, T + mb_tw);
+    std::vector<double> Rold(mb_term[i], mb_term[i] + mb_ts);
+    for (int k = 0; k < mb_tw; k++) T[k] = 0;
+    for (int k = 1; k < mb_ts; k++) mb_term[i][k] = (k % 2) ? 0.0 : MB_UNSET;
+    if (!(mask[i] & groupbit)) continue;
+    tagint comp[MBA + 1];
+    int nc = 1;
+    comp[0] = atom->tag[i];
+    for (int c = 0; (c < nc) && (nc <= MBA); c++) {
+      int a = atom->map(comp[c]);
+      if (a < 0)
+        error->one(FLERR, "Fix baoab/molblock: the molecule of atom ID {} is not fully within "
+                   "this processor's ghost atoms; increase the communication cutoff (comm_modify "
+                   "cutoff)", atom->tag[i]);
+      for (int b = 0; (b < mb_nbt[a]) && (nc <= MBA); b++) {
+        tagint t = mb_btop[(size_t) a * mb_bpa + b];
+        bool seen = false;
+        for (int q = 0; q < nc; q++)
+          if (comp[q] == t) seen = true;
+        if (!seen) comp[nc++] = t;
+      }
+    }
+    T[0] = (nc > MBA) ? 1 : 0;
+    T[1] = mb_nbt[i];
+    T[2] = mb_nat[i];
+    for (int b = 0; b < mb_nbt[i]; b++) T[3 + b] = mb_btop[(size_t) i * mb_bpa + b];
+    for (int b = 0; b < 3 * mb_nat[i]; b++) T[3 + mb_bpa + b] = mb_atop[(size_t) i * 3 * mb_apa + b];
+    for (int b = 0; b < mb_nbt[i]; b++)
+      for (int q = 0; q < (int) Told[1]; q++)
+        if (Told[3 + q] == T[3 + b]) {
+          mb_term[i][1 + 2 * b] = Rold[1 + 2 * q];
+          mb_term[i][2 + 2 * b] = Rold[2 + 2 * q];
+        }
+    for (int b = 0; b < mb_nat[i]; b++) {
+      const tagint *tn = &T[3 + mb_bpa + 3 * b];
+      for (int q = 0; q < (int) Told[2]; q++) {
+        const tagint *to = &Told[3 + mb_bpa + 3 * q];
+        if ((to[1] == tn[1]) && (((to[0] == tn[0]) && (to[2] == tn[2])) || ((to[0] == tn[2]) && (to[2] == tn[0])))) {
+          mb_term[i][1 + 2 * mb_bpa + 2 * b] = Rold[1 + 2 * mb_bpa + 2 * q];
+          mb_term[i][2 + 2 * mb_bpa + 2 * b] = Rold[2 + 2 * mb_bpa + 2 * q];
+        }
+      }
+    }
+  }
+}
+
+/* ----------------------------------------------------------------------
    molecules of more than MBA atoms (a peptide, a polymer): too large for one block, and blocks
    of a few atoms each would leave the bonds between them slow. Instead every bond and every
    angle of the molecule is one harmonic term of the fast force field,
@@ -922,8 +1258,7 @@ void FixBAOABMolblock::mb_refresh()
 
 bool FixBAOABMolblock::mb_isbig(int i) const
 {
-  tagint imol = atom->molecule[i];
-  return (imol > 0) && (imol < (tagint) mb_molcount.size()) && (mb_molcount[imol] > MBA);
+  return mb_topo[i][0] != 0;
 }
 
 // local indices ix of the atoms of bond k (kind 0; ix[0] = i) or angle k (kind 1; vertex ix[1]) of
@@ -932,13 +1267,13 @@ bool FixBAOABMolblock::mb_term_atoms(int i, int kind, int k, int *ix) const
 {
   if (kind == 0) {
     ix[0] = i;
-    ix[1] = atom->map(atom->bond_atom[i][k]);
+    ix[1] = atom->map(mb_topo[i][3 + k]);
     ix[2] = -1;
     if (ix[1] < 0) return false;
     ix[1] = domain->closest_image(i, ix[1]);
     return true;
   }
-  const tagint t[3] = {atom->angle_atom1[i][k], atom->angle_atom2[i][k], atom->angle_atom3[i][k]};
+  const tagint *t = &mb_topo[i][3 + mb_bpa + 3 * k];
   for (int a = 0; a < 3; a++) {
     if (t[a] == atom->tag[i]) {
       ix[a] = i;
@@ -1044,8 +1379,7 @@ void FixBAOABMolblock::mb_big_refresh()
     nbig++;
     cnt[0]++;
     double *T = mb_term[i];
-    int nb = MIN(atom->num_bond[i], mb_bpa);
-    int na = mb_apa ? MIN(atom->num_angle[i], mb_apa) : 0;
+    int nb = (int) mb_topo[i][1], na = (int) mb_topo[i][2];
     Fa.assign(na, 0.0);
     int ix[3];
     double s, g[3][3], Hab[3][3];
@@ -1136,24 +1470,35 @@ void FixBAOABMolblock::mb_big_refresh()
       }
     }
   }
-  int flags[2] = {nbig, nmiss}, fall[2];
+  int nunset = 0;
+  for (int i = 0; i < nlocal; i++) {
+    if (!(mask[i] & groupbit) || !mb_isbig(i)) continue;
+    for (int k = 1; k < mb_ts; k += 2)
+      if ((mb_term[i][k] > 0.0) && (mb_term[i][k + 1] == MB_UNSET)) nunset++;
+  }
+  int flags[3] = {nbig, nmiss, nunset}, fall[3];
   bigint call[5];
-  MPI_Allreduce(flags, fall, 2, MPI_INT, MPI_SUM, world);
+  MPI_Allreduce(flags, fall, 3, MPI_INT, MPI_SUM, world);
   MPI_Allreduce(cnt, call, 5, MPI_LMP_BIGINT, MPI_SUM, world);
   MPI_Allreduce(&wbig, &mb_wbig, 1, MPI_DOUBLE, MPI_MAX, world);
   mb_anybig = fall[0] > 0;
+  mb_anchored = (fall[2] == 0);
   if (!mb_anybig) return;
   if (fall[1] > 0)
     error->all(FLERR, "Fix baoab/molblock: {} bonds or angles of large molecules have an atom "
                "outside this processor's ghost atoms or more than {} bond and angle partners; "
                "increase the communication cutoff (comm_modify cutoff)", fall[1], MOLPART);
+  bigint ndrop_all;
+  MPI_Allreduce(&mb_ndrop, &ndrop_all, 1, MPI_LMP_BIGINT, MPI_SUM, world);
+  mb_ndrop = 0;
   if (mb_verbose && (comm->me == 0))
     utils::logmesg(lmp, "MOLBLOCK large molecules step {}: {} atoms, fast terms {} of {} bonds, "
-                   "{} of {} angles; fastest w*dt = {:.3f}\n", mb_step, call[0], call[3], call[1],
-                   call[4], call[2], mb_wbig * dt);
+                   "{} of {} angles; fastest w*dt = {:.3f}; {} terms dropped since the last refresh\n",
+                   mb_step, call[0], call[3], call[1], call[4], call[2], mb_wbig * dt, ndrop_all);
 }
 
-// reference values s0 of the terms, set once: the generalized forces g_q = F_q (s_q - s0_q) are
+// reference values s0 of the terms that have none yet (all at the first refresh; later, terms that
+// became fast or were newly detected): the generalized forces g_q = F_q (s_q - s0_q) are
 // those that best reproduce the raw force on the atoms, min_g sum_i |f_i + sum_q g_q ds_q/dx_i|^2 / m_i
 // (the choice of the small molecules, phi = G^-1 B M^-1 f, for coordinates that are not independent),
 // so that the fast force field starts at its own center. The bonds and angles of a large molecule
@@ -1183,7 +1528,7 @@ void FixBAOABMolblock::mb_big_anchor()
   // atoms and gradients of slot k of atom i; false if the slot is empty or its term is not fast
   auto geom = [&](int i, int k, int *ix, double &s, double (*g)[3]) {
     int kind = (k < mb_bpa) ? 0 : 1, kk = kind ? k - mb_bpa : k;
-    int n = kind ? (mb_apa ? MIN(atom->num_angle[i], mb_apa) : 0) : MIN(atom->num_bond[i], mb_bpa);
+    int n = (int) mb_topo[i][kind ? 2 : 1];
     if ((kk >= n) || (term(i, k)[0] <= 0.0)) return 0;
     if (!mb_term_atoms(i, kind, kk, ix))
       error->one(FLERR, "Fix baoab/molblock: a bond or angle partner of atom ID {} is outside "
@@ -1304,6 +1649,7 @@ void FixBAOABMolblock::mb_big_anchor()
       double s, g[3][3];
       if (geom(i, k, ix, s, g) == 0) continue;
       double *Fk = term(i, k);
+      if (Fk[1] != MB_UNSET) continue;    // set at an earlier refresh: kept
       double d = gq[(size_t) i * nslot + k] / Fk[0];
       Fk[1] = s - d;
       int kind = (k < mb_bpa) ? 0 : 1;
@@ -1320,6 +1666,49 @@ void FixBAOABMolblock::mb_big_anchor()
                    dall[1] * 180.0 / MathConst::MY_PI);
 }
 
+// a term whose coordinate is more than 10 thermal amplitudes sqrt(kT/F) from its reference value is
+// no longer the vibration it was fitted to (a bond that broke, or a close contact between two
+// molecules that was taken for a bond): it is dropped, on every atom that stores it (each owner
+// applies the same test to the same positions), until a later refresh measures it again
+void FixBAOABMolblock::mb_big_guard()
+{
+  int nlocal = atom->nlocal;
+  int *mask = atom->mask;
+  double **x = atom->x;
+  const double kT = force->boltz * t_target;
+  int ndrop = 0;
+  for (int i = 0; i < nlocal; i++) {
+    if (!(mask[i] & groupbit) || !mb_isbig(i)) continue;
+    double *T = mb_term[i];
+    int nb = (int) mb_topo[i][1], na = (int) mb_topo[i][2];
+    int ix[3];
+    double s, g[3][3];
+    for (int k = 0; k < nb + na; k++) {
+      int kind = (k < nb) ? 0 : 1;
+      int kk = kind ? k - nb : k;
+      double *Fk = kind ? &T[1 + 2 * mb_bpa + 2 * kk] : &T[1 + 2 * kk];
+      if ((Fk[0] <= 0.0) || (Fk[1] == MB_UNSET) || !mb_term_atoms(i, kind, kk, ix)) continue;
+      mb_term_geom(x, kind, ix, s, g);
+      double d = s - Fk[1];
+      if (Fk[0] * d * d <= 100.0 * kT) continue;
+      const double F0 = Fk[0];
+      Fk[0] = 0.0;
+      Fk[1] = MB_UNSET;
+      bool first = true;
+      for (int a = 0; a < (kind ? 3 : 2); a++)
+        if (atom->tag[ix[a]] < atom->tag[i]) first = false;
+      if (!first) continue;
+      ndrop++;
+      if (mb_verbose)
+        utils::logmesg(lmp, "MOLBLOCK step {}: {} of atoms {} {} {} dropped from the fast model, {:.1f} "
+                       "thermal amplitudes from its reference value\n", update->ntimestep,
+                       kind ? "angle" : "bond", atom->tag[ix[0]], atom->tag[ix[1]],
+                       kind ? atom->tag[ix[2]] : 0, fabs(d) * sqrt(F0 / kT));
+    }
+  }
+  mb_ndrop += ndrop;
+}
+
 // force of the bond and angle terms on the owned atoms of large molecules (mb_ft). Each term is
 // evaluated once per processor, from its owned atom with the lowest local index
 void FixBAOABMolblock::mb_big_force()
@@ -1331,8 +1720,7 @@ void FixBAOABMolblock::mb_big_force()
   for (int i = 0; i < nlocal; i++) {
     if (!(mask[i] & groupbit) || !mb_isbig(i)) continue;
     const double *T = mb_term[i];
-    int nb = MIN(atom->num_bond[i], mb_bpa);
-    int na = mb_apa ? MIN(atom->num_angle[i], mb_apa) : 0;
+    int nb = (int) mb_topo[i][1], na = (int) mb_topo[i][2];
     int ix[3];
     double s, g[3][3];
     for (int k = 0; k < nb + na; k++) {
@@ -1851,6 +2239,7 @@ void FixBAOABMolblock::mb_prepare()
   }
   if (mb_anybig) {
     if (!mb_anchored) mb_big_anchor();
+    mb_big_guard();
     mb_big_force();
     for (int i = 0; i < nlocal; i++) {
       if (!(atom->mask[i] & groupbit) || !mb_isbig(i)) continue;

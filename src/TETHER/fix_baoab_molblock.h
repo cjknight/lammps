@@ -115,7 +115,16 @@ class FixBAOABMolblock : public FixBAOABTetherBase {
   std::vector<MBMol> mbmols;              // this rank's molecule copies (rebuilt each call)
   std::vector<int> mb_aidx;               // local or ghost index of each copy's anchor atom
   std::vector<int> mb_member;
-  std::vector<int> mb_molcount;       // atoms per molecule ID
+  // bond topology in use: from the data file, or detected from the probes ("bonds detect")
+  static constexpr int MBDB = 6, MBDA = 24;    // detected bonds, angles per atom at most
+  static constexpr double MB_UNSET = 1.0e300;  // reference value of a term not yet set
+  int mb_detect, mb_tw, mb_sized;     // detect bonds, row length of mb_topo, state sized after detection
+  tagint **mb_topo;                   // per atom: [0] large molecule, [1] bonds, [2] angles, then their atom IDs
+  std::vector<double> mb_K;           // nall x MOLPART: stretch stiffness of each partner pair (detection)
+  void mb_candidates(int, const double (*)[3], int, const int *, const std::vector<double> &, int,
+                     const std::vector<tagint> &, const std::vector<double> &);
+  void mb_detect_topology();
+  void mb_classify();
   // molecules of more than MBA atoms (see mb_big_refresh()): one harmonic term per bond and per
   // angle, constants fitted to the measured Hessian, stored with every atom of the term
   int mb_ts, mb_anybig, mb_anchored;  // row length of mb_term, any such molecule, s0 set
@@ -126,6 +135,8 @@ class FixBAOABMolblock : public FixBAOABTetherBase {
   bool mb_term_atoms(int, int, int, int *) const;
   void mb_big_refresh();
   void mb_big_anchor();
+  void mb_big_guard();
+  bigint mb_ndrop;                    // terms dropped by mb_big_guard() since the last refresh
   void mb_big_force();
   int mb_nicmax, mb_ss, mb_bpa, mb_apa, mb_commflag, mb_probe_size, mb_nmax;
   double **mb_state;                      // per atom: [0] = 1 if anchor holding state, then MBMol
