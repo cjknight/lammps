@@ -138,6 +138,7 @@ class FixBAOABMolblock : public FixBAOABTetherBase {
   void mb_big_anchor();
   void mb_big_guard();
   double *mb_ke;                      // per atom: corrected kinetic energy (see mb_final_integrate())
+  int mb_average;                     // EXPERIMENT: average the probed second derivatives over all probes
   bigint mb_ngroup;                   // atoms in the fix group
   bigint mb_ndrop;                    // terms dropped by mb_big_guard() since the last refresh
   void mb_big_force();

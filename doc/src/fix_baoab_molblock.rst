@@ -226,6 +226,12 @@ invoked during :doc:`energy minimization <minimize>`.
 Restrictions
 """"""""""""
 
+With a pair style that cannot compute the force on a single atom (most
+many-body potentials), the force constants are measured by displacing one
+atom at a time and recomputing all forces.  This takes 6 force
+evaluations per atom for each measurement and is supported on one
+processor only.
+
 This fix is part of the TETHER package.  It is only enabled if LAMMPS
 was built with that package.  See the :doc:`Build package
 <Build_package>` page for more info.

@@ -39,6 +39,8 @@
 #include "random_mars.h"
 #include "update.h"
 
+#include <cstdint>
+#include <array>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -70,6 +72,7 @@ FixBAOABMolblock::FixBAOABMolblock(LAMMPS *lmp, int narg, char **arg) :
   gamma_soft = 0.0;
   gamma_soft_was_set = 0;
   mb_verbose = 0;
+  mb_average = 0;
   mb_inner_user = 0;
   mb_nin = 1;
   mb_wmax = 0.0;
@@ -119,6 +122,11 @@ FixBAOABMolblock::FixBAOABMolblock(LAMMPS *lmp, int narg, char **arg) :
       if (strcmp(arg[iarg + 1], "data") == 0) mb_detect = 0;
       else if (strcmp(arg[iarg + 1], "detect") == 0) mb_detect = 1;
       else error->all(FLERR, iarg + 1, "Fix baoab/molblock bonds must be data or detect");
+      iarg += 2;
+    } else if (strcmp(arg[iarg], "average") == 0) {
+      // EXPERIMENT (workloads/airebo_polyethylene): see mb_avg
+      if (iarg + 2 > narg) utils::missing_cmd_args(FLERR, "fix baoab/molblock average", error);
+      mb_average = utils::logical(FLERR, arg[iarg + 1], false, lmp);
       iarg += 2;
     } else if (strcmp(arg[iarg], "verbose") == 0) {
       if (iarg + 2 > narg) utils::missing_cmd_args(FLERR, "fix baoab/molblock verbose", error);
@@ -678,6 +686,15 @@ template <int W> static bool mb_solve(int n, double (*A)[W], double *b)
 
 static int mb_lin_axis(const double (*xr)[3], int a, int c, double *e);
 
+// EXPERIMENT (keyword average yes; workloads/airebo_polyethylene): running sums of the probed blocks
+// dF_j/dx_i of every pair of atom IDs (and of each atom's own block), over all probes of this process,
+// in the fixed frame of the box. With it, bonds are detected and force constants fitted from the mean
+// second derivatives and not from one snapshot. Kept outside the fix so that a first fix can collect
+// the snapshots at a small timestep and a second one use them. One processor, 32-bit atom IDs, no
+// rotation of the molecules between the snapshots: not for production.
+static std::unordered_map<uint64_t, std::array<double, 10>> mb_avg;
+static int mb_avg_rounds = 0;
+
 void FixBAOABMolblock::mb_refresh()
 {
   const int MBMAX = MOLPART;
@@ -699,6 +716,8 @@ void FixBAOABMolblock::mb_refresh()
   mb_nbt.assign(nall, 0);
   mb_nat.assign(nall, 0);
   if (list) neighbor->build_one(list);    // occasional under molblock, see init()
+  if (mb_average && mb_detect && (comm->me == 0))
+    utils::logmesg(lmp, "MOLBLOCK average: probe round {} of this process\n", ++mb_avg_rounds);
   mb_K.assign((size_t) nall * MBMAX, 0.0);
   for (int i = 0; i < nlocal; i++) {
     if (!(mask[i] & groupbit)) continue;
@@ -978,7 +997,9 @@ void FixBAOABMolblock::mb_refresh()
    2. it is at least 0.4 times as stiff as the stiffest pair of the less stiffly bound of its two
       atoms. Close contacts between molecules reach 0.1 to 0.3 (two water oxygens at 2.7 A against
       their O-H bonds), the bonds of a peptide are at 0.7 or more, and a single bond between two
-      atoms that both carry stiffer bonds is at about 0.5;
+      atoms that both carry stiffer bonds is at about 0.5. (Known limit: with a many-body potential
+      the stiffness of a bond changes with the thermal motion, and real bonds fall below 0.4; see
+      workloads/airebo_polyethylene/README.md);
    3. its atoms are not joined by a chain of one, two or three other pairs that are all more
       than twice as stiff (two atoms bonded to the same atom, or the ends of three bonds in a
       row, are tied to each other through those bonds, not by a bond of their own).
@@ -1016,6 +1037,18 @@ void FixBAOABMolblock::mb_candidates(int i, const double (*H)[3], int jnum, cons
   };
   for (int k = 0; k < nb; k++) add(bt[k], &Hcb[(size_t) k * 9]);
   for (int k = 0; k < jnum; k++) add(tag[jlist[k] & NEIGHMASK], &Hc[(size_t) k * 9]);
+  if (mb_average) {
+    auto mean = [&](tagint t, double *blk) {
+      auto &A = mb_avg[((uint64_t) tag[i] << 32) | (uint64_t) t];
+      for (int s = 0; s < 9; s++) {
+        A[s] += blk[s];
+        blk[s] = A[s] / (A[9] + 1.0);
+      }
+      A[9] += 1.0;
+    };
+    mean(tag[i], &mb_Hown[(size_t) i * 9]);
+    for (int p = 0; p < (int) tg.size(); p++) mean(tg[p], &X[(size_t) p * 9]);
+  }
 
   std::vector<std::pair<double, int>> order;
   for (int p = 0; p < (int) tg.size(); p++) {
