@@ -205,7 +205,21 @@ Restart, fix_modify, output, run start/stop, minimize info
 No information about this fix is written to :doc:`binary restart files
 <restart>`; the force constants are measured again at the start of each
 run.  None of the :doc:`fix_modify <fix_modify>` options apply.  This fix
-computes no output quantities.  The *start* and *stop* keywords of the
+computes a global vector of length 1 and a per-atom vector, which can be
+accessed by various :doc:`output commands <Howto_output>`.  The per-atom
+vector is a corrected kinetic energy of each atom (energy units) and the
+global vector holds the corresponding kinetic temperature of the fix group,
+counting 3 degrees of freedom per atom.  The kinetic temperature computed
+from the velocities at the end of a timestep, as by :doc:`compute temp
+<compute_temp>`, is too low for this integrator by a fraction
+:math:`(\omega \Delta t)^2 / 4` for each vibration of angular frequency
+:math:`\omega` that is not in the fast model (about 4% for a peptide in
+water at a 4 fs timestep), although positions are sampled at the target
+temperature.  The corrected values use the velocities just before the last
+half kick of the slow forces, which do not have this error; for molecules
+of up to 5 atoms only the part of that kick perpendicular to the molecule's
+bonds and angles is left out.  The dynamics
+are not affected.  The vector value is "intensive".  The *start* and *stop* keywords of the
 :doc:`run <run>` command ramp the target temperature.  This fix is not
 invoked during :doc:`energy minimization <minimize>`.
 

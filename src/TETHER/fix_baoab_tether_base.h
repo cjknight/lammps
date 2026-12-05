@@ -69,6 +69,9 @@ class FixBAOABTetherBase : public FixBAOAB {
   // full-system reference (e.g. lj_longstep_prototype.py's FD Hessian),
   // not to be fast -- keep debug runs short.
   int force_eval_full;
+  // full_system_force(): read the force on a ghost neighbor from its owned image (the ghost's own
+  // entry holds only part of it once the forces were sent back to the owners); single process only
+  int full_force_owner_image;
 
   // THROWAWAY DIAGNOSTIC, not a production keyword: when set (>=0), every
   // time partial_force() is called for this one atom tag with

@@ -47,7 +47,7 @@ int FixBAOABTetherBase::base_narg(LAMMPS *lmp, int narg, const char *style)
 FixBAOABTetherBase::FixBAOABTetherBase(LAMMPS *lmp, int narg, char **arg, const char *style) :
     FixBAOAB(lmp, base_narg(lmp, narg, style), arg), n_recompute_calls(0), style_name(style),
     list(nullptr), eps(0.0), eps_was_set(0), use_local_partial_force(0), force_eval_full(0),
-    pforce_debug_tag(-1)
+    full_force_owner_image(0), pforce_debug_tag(-1)
 {
 }
 
@@ -609,6 +609,10 @@ bool FixBAOABTetherBase::full_system_force(int i, const double *xtrial, double *
   if (fneigh)
     for (int jj = 0; jj < jnum; jj++) {
       int j = jlist[jj] & NEIGHMASK;
+      if (full_force_owner_image && (j >= atom->nlocal)) {
+        int jo = atom->map(atom->tag[j]);
+        if ((jo >= 0) && (jo < atom->nlocal)) j = jo;
+      }
       fneigh[3 * jj + 0] = f[j][0];
       fneigh[3 * jj + 1] = f[j][1];
       fneigh[3 * jj + 2] = f[j][2];

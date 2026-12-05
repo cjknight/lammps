@@ -22,6 +22,7 @@
 #include "error.h"
 #include "fix.h"
 #include "force.h"
+#include "group.h"
 #include "improper.h"
 #include "integrate.h"
 #include "kspace.h"
@@ -52,8 +53,17 @@ using namespace FixConst;
 /* ---------------------------------------------------------------------- */
 
 FixBAOABMolblock::FixBAOABMolblock(LAMMPS *lmp, int narg, char **arg) :
-    FixBAOABTetherBase(lmp, narg, arg, "Fix baoab/molblock"), mb_state(nullptr), mb_anc(nullptr), mb_term(nullptr), mb_topo(nullptr)
+    FixBAOABTetherBase(lmp, narg, arg, "Fix baoab/molblock"), mb_state(nullptr), mb_anc(nullptr), mb_term(nullptr), mb_topo(nullptr), mb_ke(nullptr)
 {
+  // outputs: global vector [1] = corrected kinetic temperature of the fix group, per-atom vector =
+  // corrected kinetic energy (see mb_final_integrate())
+  vector_flag = 1;
+  size_vector = 1;
+  extvector = 0;
+  peratom_flag = 1;
+  size_peratom_cols = 0;
+  peratom_freq = 1;
+  mb_ngroup = 0;
   theta = -1.0;
   refresh_every = -1;
   heff_samples = 0;
@@ -169,6 +179,7 @@ FixBAOABMolblock::~FixBAOABMolblock()
   memory->destroy(mb_anc);
   memory->destroy(mb_term);
   memory->destroy(mb_topo);
+  memory->destroy(mb_ke);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -198,7 +209,22 @@ void FixBAOABMolblock::init()
     error->all(FLERR, Error::NOLASTLINE, "Fix baoab/molblock eps must be > 0 (the neighbor skin "
                "is 0: set eps explicitly)");
 
+  // a pair style with neither per-atom force routine (most many-body potentials): the probes
+  // displace one atom at a time and recompute all forces instead, 6 force evaluations per atom
+  if (force->pair && !force->pair->has_local_partial_force && !force->pair->single_enable) {
+    if (comm->nprocs > 1)
+      error->all(FLERR, Error::NOLASTLINE, "Fix baoab/molblock: pair style {} cannot give the "
+                 "force on a single atom, so the force constants are measured by recomputing "
+                 "all forces, which is supported on one processor only", force->pair_style);
+    force_eval_full = 1;
+    full_force_owner_image = 1;
+    if (mb_verbose && (comm->me == 0))
+      utils::logmesg(lmp, "MOLBLOCK: pair style {} cannot give the force on a single atom; force "
+                     "constants are measured by recomputing all forces (6 force evaluations per "
+                     "atom at each measurement)\n", force->pair_style);
+  }
   init_probe_kernels();
+  mb_ngroup = group->count(igroup);
   // the list is read only by the curvature probes at a refresh, so it is occasional and built
   // on demand (rebuilding it with every pair list cost about as much as the pair list itself)
   neighbor->add_request(this, NeighConst::REQ_FULL | NeighConst::REQ_OCCASIONAL);
@@ -238,11 +264,14 @@ void FixBAOABMolblock::grow_arrays(int nmax)
   memory->grow(mb_anc, nmax, "baoab/molblock:mb_anc");
   memory->grow(mb_term, nmax, mb_ts, "baoab/molblock:mb_term");
   memory->grow(mb_topo, nmax, mb_tw, "baoab/molblock:mb_topo");
+  memory->grow(mb_ke, nmax, "baoab/molblock:mb_ke");
+  vector_atom = mb_ke;
   for (int i = mb_nmax; i < nmax; i++) {
     mb_state[i][0] = 0.0;
     mb_anc[i] = 0;
     for (int k = 0; k < mb_ts; k++) mb_term[i][k] = 0.0;
     for (int k = 0; k < mb_tw; k++) mb_topo[i][k] = 0;
+    mb_ke[i] = 0.0;
   }
   mb_nmax = MAX(mb_nmax, nmax);
 }
@@ -2438,7 +2467,22 @@ int FixBAOABMolblock::mb_stiff_modes(const MBMol &M, const double (*xr)[3]) cons
   return nstiff;
 }
 
-// molblock outer step, second half: B_slow(dt/2) with the slow force f - f_fast at the new x
+/* molblock outer step, second half: B_slow(dt/2) with the slow force f - f_fast at the new x.
+
+   Corrected kinetic energy. The velocities at the end of a step give a kinetic temperature that is
+   too low by (omega*dt)^2/4 for every vibration of frequency omega that is left to the large step
+   (the positions are sampled correctly; -4% on a peptide at 4 fs). The velocities just before
+   this closing kick of the slow force do not have that error: for a vibration on the large step
+   they are the half-step velocities, v - (dt/2) omega^2 x, whose mean square is kT/m. Along a fast
+   coordinate it is the other way round: the slow force has a nearly constant part there (what the
+   harmonic fast model leaves over), the end-of-step velocity is the right one and the velocity before
+   the kick is too large (water read +15 K at 4 fs). So for the small molecules the kick is undone
+   only perpendicular to the fast coordinates: v_c = v_end - (dt/2) (a - a_par), with
+   a_par = M^-1 B^T G^-1 B a the part of the slow acceleration a along the molecule's bonds and angles.
+   For the atoms of large molecules that projection would need a solve over the whole molecule at
+   every step and the full kick is undone (peptide: within 2 K of the target from 2 to 4 fs). The
+   kinetic energy of v_c is stored per atom (mb_ke) and gives the temperature of compute_vector().
+   The dynamics are not changed; the forces on ghost atoms this needs cost one exchange per step. */
 void FixBAOABMolblock::mb_final_integrate()
 {
   double **v = atom->v;
@@ -2449,8 +2493,13 @@ void FixBAOABMolblock::mb_final_integrate()
   int *mask = atom->mask;
   int nlocal = atom->nlocal;
 
+  mb_commflag = 1;
+  comm->forward_comm(this, 6);
+  mb_commflag = 0;
   mb_gather();
   mb_member.assign(nlocal, 0);
+  const double kefac = 0.5 * force->mvv2e;
+  for (int i = 0; i < nlocal; i++) mb_ke[i] = 0.0;
   for (auto &M : mbmols) {
     int loc[MBA];
     double xr[MBA][3], ff[MBA][3];
@@ -2459,10 +2508,39 @@ void FixBAOABMolblock::mb_final_integrate()
                  "this processor's ghost atoms; increase the communication cutoff (comm_modify cutoff)",
                  M.tag[0]);
     mb_fast_force(M, xr, ff);
+    // part of the slow acceleration along the molecule's fast coordinates, M^-1 B^T G^-1 B a
+    double apar[MBA][3];
+    for (int a = 0; a < M.n; a++) apar[a][0] = apar[a][1] = apar[a][2] = 0.0;
+    int nc = M.nic;
+    if ((nc > 0) && M.have_s0) {
+      double sg[MBN], Bc[MBN][MBN], G[MBN][MBN], lam[MBN];
+      mb_ic_eval(M, xr, sg, Bc);
+      for (int q = 0; q < nc; q++) {
+        double sum = 0.0;
+        for (int a = 0; a < M.n; a++)
+          for (int p = 0; p < 3; p++) sum += Bc[q][3 * a + p] * (f[loc[a]][p] - ff[a][p]) / M.m[a];
+        lam[q] = sum;
+        for (int r = 0; r < nc; r++) {
+          double t = 0.0;
+          for (int C = 0; C < 3 * M.n; C++) t += Bc[q][C] * Bc[r][C] / M.m[C / 3];
+          G[q][r] = t;
+        }
+      }
+      if (mb_solve(nc, G, lam))
+        for (int a = 0; a < M.n; a++)
+          for (int p = 0; p < 3; p++) {
+            double sum = 0.0;
+            for (int q = 0; q < nc; q++) sum += Bc[q][3 * a + p] * lam[q];
+            apar[a][p] = sum / M.m[a];
+          }
+    }
     for (int a = 0; a < M.n; a++) {
       int i = loc[a];
       if (i >= nlocal) continue;
       mb_member[i] = 1;
+      double vc[3];
+      for (int p = 0; p < 3; p++) vc[p] = v[i][p] + dtf * apar[a][p];
+      mb_ke[i] = kefac * M.m[a] * (vc[0] * vc[0] + vc[1] * vc[1] + vc[2] * vc[2]);
       for (int p = 0; p < 3; p++) v[i][p] += dtf * (f[i][p] - ff[a][p]) / M.m[a];
     }
   }
@@ -2472,13 +2550,33 @@ void FixBAOABMolblock::mb_final_integrate()
       if (!(mask[i] & groupbit) || !mb_isbig(i)) continue;
       mb_member[i] = 1;
       double mi = rmass ? rmass[i] : mass[type[i]];
+      mb_ke[i] = kefac * mi * (v[i][0] * v[i][0] + v[i][1] * v[i][1] + v[i][2] * v[i][2]);
       for (int p = 0; p < 3; p++) v[i][p] += dtf * (f[i][p] - mb_ft[(size_t) i * 3 + p]) / mi;
     }
   }
   for (int i = 0; i < nlocal; i++) {
     if (!(mask[i] & groupbit) || mb_member[i]) continue;
     double mi = rmass ? rmass[i] : mass[type[i]];
+    mb_ke[i] = kefac * mi * (v[i][0] * v[i][0] + v[i][1] * v[i][1] + v[i][2] * v[i][2]);
     for (int k = 0; k < 3; k++) v[i][k] += dtf * f[i][k] / mi;
   }
+}
+
+/* ----------------------------------------------------------------------
+   global vector [1]: corrected kinetic temperature of the fix group, from the
+   per-atom corrected kinetic energies and 3 degrees of freedom per atom (the
+   thermostat acts on every degree of freedom)
+------------------------------------------------------------------------- */
+
+double FixBAOABMolblock::compute_vector(int /*n*/)
+{
+  int nlocal = atom->nlocal;
+  int *mask = atom->mask;
+  double sum = 0.0, all;
+  for (int i = 0; i < nlocal; i++)
+    if (mask[i] & groupbit) sum += mb_ke[i];
+  MPI_Allreduce(&sum, &all, 1, MPI_DOUBLE, MPI_SUM, world);
+  if (mb_ngroup == 0) return 0.0;
+  return 2.0 * all / (3.0 * mb_ngroup * force->boltz);
 }
 

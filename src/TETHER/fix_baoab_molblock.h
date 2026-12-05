@@ -39,6 +39,7 @@ class FixBAOABMolblock : public FixBAOABTetherBase {
   void initial_integrate(int) override;
   void final_integrate() override;
   double memory_usage() override;
+  double compute_vector(int) override;
   void grow_arrays(int) override;
   void copy_arrays(int, int, int) override;
   int pack_exchange(int, double *) override;
@@ -136,6 +137,8 @@ class FixBAOABMolblock : public FixBAOABTetherBase {
   void mb_big_refresh();
   void mb_big_anchor();
   void mb_big_guard();
+  double *mb_ke;                      // per atom: corrected kinetic energy (see mb_final_integrate())
+  bigint mb_ngroup;                   // atoms in the fix group
   bigint mb_ndrop;                    // terms dropped by mb_big_guard() since the last refresh
   void mb_big_force();
   int mb_nicmax, mb_ss, mb_bpa, mb_apa, mb_commflag, mb_probe_size, mb_nmax;
