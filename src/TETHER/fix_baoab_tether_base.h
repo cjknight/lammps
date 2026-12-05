@@ -120,7 +120,7 @@ class FixBAOABTetherBase : public FixBAOAB {
   void probe_atom(int i, const double *xi, bool with_neighbors, bool with_bonds, double (*H)[3],
                   int &jnum, int *&jlist, std::vector<double> &Hc,
                   std::vector<tagint> &bond_tag_buf, std::vector<double> &Hc_bond, int &n_bond);
-  static constexpr int MOLPART = 4;      // max molecule partners per atom (collect_partners())
+  static constexpr int MOLPART = 16;     // max molecule partners per atom (collect_partners())
   void collect_partners(const double (*H)[3], int jnum, const int *jlist,
                         const std::vector<double> &Hc, int n_bond,
                         const std::vector<tagint> &bond_tag_buf,

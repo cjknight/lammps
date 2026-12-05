@@ -1874,7 +1874,7 @@ void FixBAOABTether::modal_force_correction(int i, double mi, double *fcorr) con
 
 void FixBAOABTether::molblock_diagnostic()
 {
-  const int MBMAX = 4;
+  const int MBMAX = MOLPART;
   int nlocal = atom->nlocal;
   int *mask = atom->mask;
   double *mass = atom->mass;

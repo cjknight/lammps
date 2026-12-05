@@ -115,7 +115,18 @@ class FixBAOABMolblock : public FixBAOABTetherBase {
   std::vector<MBMol> mbmols;              // this rank's molecule copies (rebuilt each call)
   std::vector<int> mb_aidx;               // local or ghost index of each copy's anchor atom
   std::vector<int> mb_member;
-  std::vector<int> mb_molcount;       // atoms per molecule ID (large molecules: hydrogen clusters)
+  std::vector<int> mb_molcount;       // atoms per molecule ID
+  // molecules of more than MBA atoms (see mb_big_refresh()): one harmonic term per bond and per
+  // angle, constants fitted to the measured Hessian, stored with every atom of the term
+  int mb_ts, mb_anybig, mb_anchored;  // row length of mb_term, any such molecule, s0 set
+  double mb_wbig;                     // fastest term frequency (1/time)
+  double **mb_term;                   // per atom: [0] = 1 if s0 set, then (F, s0) per bond, per angle
+  std::vector<double> mb_dx, mb_ft;   // substep displacement (nall x 3), term force (nlocal x 3)
+  bool mb_isbig(int) const;
+  bool mb_term_atoms(int, int, int, int *) const;
+  void mb_big_refresh();
+  void mb_big_anchor();
+  void mb_big_force();
   int mb_nicmax, mb_ss, mb_bpa, mb_apa, mb_commflag, mb_probe_size, mb_nmax;
   double **mb_state;                      // per atom: [0] = 1 if anchor holding state, then MBMol
   tagint *mb_anc;                         // per atom: anchor tag of its molecule (0 = none)
