@@ -927,10 +927,12 @@ void FixBAOABTetherBase::host_forward_comm()
     std::vector<double> xg(3 * (nall - nlocal));
     for (int i = nlocal; i < nall; i++)
       for (int a = 0; a < 3; a++) xg[3 * (i - nlocal) + a] = atom->x[i][a];
-    int save = lmp->kokkos->forward_comm_legacy;
-    lmp->kokkos->forward_comm_legacy = 1;
+    // CommKokkos caches the flag at init(): flip its own copy
+    auto *commKK = dynamic_cast<CommKokkos *>(comm);
+    bool save = commKK->forward_comm_legacy;
+    commKK->forward_comm_legacy = true;
     comm->forward_comm();
-    lmp->kokkos->forward_comm_legacy = save;
+    commKK->forward_comm_legacy = save;
     atomKK->sync(Host, X_MASK);
     double dmax = 0.0;
     int nbad = 0, ibad = -1;

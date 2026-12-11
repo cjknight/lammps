@@ -411,6 +411,19 @@ void MLIAPDataKokkos<DeviceType>::update_charges()
     atomKK->modified(Host, Q_MASK);
     if (force->kspace) force->kspace->qsum_qsq(1);
   }
+
+/* ----------------------------------------------------------------------
+   convert a pointer to the base class into one to this class, nullptr if
+   it points to an instance of another class.  this must be done here,
+   where the class is explicitly instantiated: elsewhere the dynamic_cast
+   uses a hidden local copy of the type information with the C++ ABI of
+   macOS on arm64, so the linker warns about different visibility settings
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+MLIAPDataKokkos<DeviceType> *MLIAPDataKokkos<DeviceType>::cast(MLIAPData *ptr)
+{
+  return dynamic_cast<MLIAPDataKokkos<DeviceType> *>(ptr);
 }
 
 /* ---------------------------------------------------------------------- */

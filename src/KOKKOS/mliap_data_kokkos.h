@@ -62,6 +62,8 @@ template <class DeviceType> class MLIAPDataKokkos : public MLIAPData {
   MLIAPDataKokkos(class LAMMPS *, int, int *, class MLIAPModel *, class MLIAPDescriptor *,
                   class PairMLIAPKokkos<DeviceType> * = nullptr);
   ~MLIAPDataKokkos() override;
+  // checked conversion from a base class pointer, see the .cpp file
+  static MLIAPDataKokkos<DeviceType> *cast(class MLIAPData *);
   ExecutionSpace execution_space;
 
   void generate_neighdata(class NeighList *, int = 0, int = 0) override;

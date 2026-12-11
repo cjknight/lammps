@@ -29,6 +29,7 @@
 #include "improper.h"
 #include "kokkos.h"
 #include "kspace.h"
+#include "fix.h"
 #include "modify.h"
 #include "neighbor.h"
 #include "pair.h"
@@ -38,6 +39,7 @@
 using namespace LAMMPS_NS;
 enum{REGULAR,ESKM};
 
+namespace {
 template<class ViewA, class ViewB>
 struct ForceAdder {
   ViewA a;
@@ -51,9 +53,11 @@ struct ForceAdder {
     a(i,2) += b(i,2);
   }
 };
+}    // namespace
 
 /* ---------------------------------------------------------------------- */
 
+namespace {
 template<class View>
 struct Zero {
   View v;
@@ -66,6 +70,7 @@ struct Zero {
     v(i,2) = 0;
   }
 };
+}    // namespace
 
 /* ---------------------------------------------------------------------- */
 
@@ -92,9 +97,6 @@ void ThirdOrderKokkos::command(int narg, char **arg)
 
 void ThirdOrderKokkos::update_force()
 {
-  int n_pre_force = modify->n_pre_force;
-  int n_pre_reverse = modify->n_pre_reverse;
-  int n_post_force = modify->n_post_force_any;
 
   lmp->kokkos->auto_sync = 0;
 
@@ -109,56 +111,92 @@ void ThirdOrderKokkos::update_force()
   if ((modify->get_fix_by_id("package_intel")) != nullptr)
     neighbor->decide();
 
-  if (n_pre_force) {
+  if (modify->has_fixes(FixConst::PRE_FORCE)) {
     modify->pre_force(vflag);
     timer->stamp(Timer::MODIFY);
   }
+
+  // as in VerletKokkos::host_force_styles(), host styles without KOKKOS
+  // support that do not modify forces need neither the copy of their data
+  // to the host nor the force merge below; they are synced before their
+  // compute() like any style
 
   bool execute_on_host = false;
   uint64_t datamask_read_host = 0;
 
   if (pair_compute_flag) {
-    if (force->pair->execution_space==Host ||
-        force->pair->execution_space==HostKK) {
+    if ((force->pair->execution_space==Host ||
+         force->pair->execution_space==HostKK) &&
+        (force->pair->kokkosable ||
+         (force->pair->datamask_modify & F_MASK))) {
       execute_on_host  = true;
       datamask_read_host   |= force->pair->datamask_read;
     }
   }
   if (atomKK->molecular && force->bond)  {
-    if (force->bond->execution_space==Host ||
-        force->bond->execution_space==HostKK) {
+    if ((force->bond->execution_space==Host ||
+         force->bond->execution_space==HostKK) &&
+        (force->bond->kokkosable ||
+         (force->bond->datamask_modify & F_MASK))) {
       execute_on_host  = true;
       datamask_read_host   |= force->bond->datamask_read;
     }
   }
   if (atomKK->molecular && force->angle) {
-    if (force->angle->execution_space==Host ||
-        force->angle->execution_space==HostKK) {
+    if ((force->angle->execution_space==Host ||
+         force->angle->execution_space==HostKK) &&
+        (force->angle->kokkosable ||
+         (force->angle->datamask_modify & F_MASK))) {
       execute_on_host  = true;
       datamask_read_host   |= force->angle->datamask_read;
     }
   }
   if (atomKK->molecular && force->dihedral) {
-    if (force->dihedral->execution_space==Host ||
-        force->dihedral->execution_space==HostKK) {
+    if ((force->dihedral->execution_space==Host ||
+         force->dihedral->execution_space==HostKK) &&
+        (force->dihedral->kokkosable ||
+         (force->dihedral->datamask_modify & F_MASK))) {
       execute_on_host  = true;
       datamask_read_host   |= force->dihedral->datamask_read;
     }
   }
   if (atomKK->molecular && force->improper) {
-    if (force->improper->execution_space==Host ||
-        force->improper->execution_space==HostKK) {
+    if ((force->improper->execution_space==Host ||
+         force->improper->execution_space==HostKK) &&
+        (force->improper->kokkosable ||
+         (force->improper->datamask_modify & F_MASK))) {
       execute_on_host  = true;
       datamask_read_host   |= force->improper->datamask_read;
     }
   }
   if (kspace_compute_flag) {
-    if (force->kspace->execution_space==Host ||
-        force->kspace->execution_space==HostKK) {
+    if ((force->kspace->execution_space==Host ||
+         force->kspace->execution_space==HostKK) &&
+        (force->kspace->kokkosable ||
+         (force->kspace->datamask_modify & F_MASK))) {
       execute_on_host  = true;
       datamask_read_host   |= force->kspace->datamask_read;
     }
   }
+
+  // as in VerletKokkos::run()
+
+  if (execute_on_host)
+    atomKK->sync(pair_compute_flag ? force->pair->execution_space : Device,
+                 F_MASK | ENERGY_MASK | VIRIAL_MASK);
+
+  AtomKokkos::ExcludeMask exclude_guard(atomKK,
+    (execute_on_host && !std::is_same_v<LMPHostType,LMPDeviceType>)
+      ? (F_MASK | ENERGY_MASK | VIRIAL_MASK) : 0);
+
+  // the per-atom data the host styles read is copied to the host further
+  // down by sync_pinned(), an asynchronous copy on a separate stream that
+  // does not wait for kernels launched earlier, e.g. the forward
+  // communication of the ghost atoms.  Wait for them here, before the pair
+  // style is launched, so the pair kernel can still overlap with the host
+  // styles
+
+  if (execute_on_host) LMPDeviceType().fence();
 
   // when a non-KOKKOS style runs inside a KOKKOS run, enable auto_sync for
   // the duration of its compute so that any sync()/modified() it triggers
@@ -169,12 +207,10 @@ void ThirdOrderKokkos::update_force()
     int prev_auto_sync = lmp->kokkos->auto_sync;
     if (!force->pair->kokkosable) lmp->kokkos->auto_sync = 1;
     atomKK->sync(force->pair->execution_space,force->pair->datamask_read);
-    atomKK->sync(force->pair->execution_space,~(~force->pair->datamask_read|(F_MASK | ENERGY_MASK | VIRIAL_MASK)));
     Kokkos::Timer ktimer;
     force->pair->compute(eflag,vflag);
     lmp->kokkos->auto_sync = prev_auto_sync;
     atomKK->modified(force->pair->execution_space,force->pair->datamask_modify);
-    atomKK->modified(force->pair->execution_space,~(~force->pair->datamask_modify|(F_MASK | ENERGY_MASK | VIRIAL_MASK)));
     timer->stamp(Timer::PAIR);
   }
 
@@ -195,7 +231,7 @@ void ThirdOrderKokkos::update_force()
         force->pair->execution_space!=HostKK)) {
       Kokkos::deep_copy(LMPHostType(),atomKK->k_f.view_hostkk(),0.0);
       atomKK->k_f.modify_hostkk_legacy();
-      if (atomKK->k_f.NEED_TRANSFORM)
+      if (decltype(atomKK->k_f)::NEED_TRANSFORM)
         Kokkos::deep_copy(LMPHostType(),atomKK->k_f.view_host(),0.0);
     }
   }
@@ -204,34 +240,34 @@ void ThirdOrderKokkos::update_force()
     if (force->bond) {
       int prev_auto_sync = lmp->kokkos->auto_sync;
       if (!force->bond->kokkosable) lmp->kokkos->auto_sync = 1;
-      atomKK->sync(force->bond->execution_space,~(~force->bond->datamask_read|(F_MASK | ENERGY_MASK | VIRIAL_MASK)));
+      atomKK->sync(force->bond->execution_space,force->bond->datamask_read);
       force->bond->compute(eflag,vflag);
       lmp->kokkos->auto_sync = prev_auto_sync;
-      atomKK->modified(force->bond->execution_space,~(~force->bond->datamask_modify|(F_MASK | ENERGY_MASK | VIRIAL_MASK)));
+      atomKK->modified(force->bond->execution_space,force->bond->datamask_modify);
     }
     if (force->angle) {
       int prev_auto_sync = lmp->kokkos->auto_sync;
       if (!force->angle->kokkosable) lmp->kokkos->auto_sync = 1;
-      atomKK->sync(force->angle->execution_space,~(~force->angle->datamask_read|(F_MASK | ENERGY_MASK | VIRIAL_MASK)));
+      atomKK->sync(force->angle->execution_space,force->angle->datamask_read);
       force->angle->compute(eflag,vflag);
       lmp->kokkos->auto_sync = prev_auto_sync;
-      atomKK->modified(force->angle->execution_space,~(~force->angle->datamask_modify|(F_MASK | ENERGY_MASK | VIRIAL_MASK)));
+      atomKK->modified(force->angle->execution_space,force->angle->datamask_modify);
     }
     if (force->dihedral) {
       int prev_auto_sync = lmp->kokkos->auto_sync;
       if (!force->dihedral->kokkosable) lmp->kokkos->auto_sync = 1;
-      atomKK->sync(force->dihedral->execution_space,~(~force->dihedral->datamask_read|(F_MASK | ENERGY_MASK | VIRIAL_MASK)));
+      atomKK->sync(force->dihedral->execution_space,force->dihedral->datamask_read);
       force->dihedral->compute(eflag,vflag);
       lmp->kokkos->auto_sync = prev_auto_sync;
-      atomKK->modified(force->dihedral->execution_space,~(~force->dihedral->datamask_modify|(F_MASK | ENERGY_MASK | VIRIAL_MASK)));
+      atomKK->modified(force->dihedral->execution_space,force->dihedral->datamask_modify);
     }
     if (force->improper) {
       int prev_auto_sync = lmp->kokkos->auto_sync;
       if (!force->improper->kokkosable) lmp->kokkos->auto_sync = 1;
-      atomKK->sync(force->improper->execution_space,~(~force->improper->datamask_read|(F_MASK | ENERGY_MASK | VIRIAL_MASK)));
+      atomKK->sync(force->improper->execution_space,force->improper->datamask_read);
       force->improper->compute(eflag,vflag);
       lmp->kokkos->auto_sync = prev_auto_sync;
-      atomKK->modified(force->improper->execution_space,~(~force->improper->datamask_modify|(F_MASK | ENERGY_MASK | VIRIAL_MASK)));
+      atomKK->modified(force->improper->execution_space,force->improper->datamask_modify);
     }
     timer->stamp(Timer::BOND);
   }
@@ -239,7 +275,7 @@ void ThirdOrderKokkos::update_force()
   if (kspace_compute_flag) {
     int prev_auto_sync = lmp->kokkos->auto_sync;
     if (!force->kspace->kokkosable) lmp->kokkos->auto_sync = 1;
-    atomKK->sync(force->kspace->execution_space,~(~force->kspace->datamask_read|(F_MASK | ENERGY_MASK | VIRIAL_MASK)));
+    atomKK->sync(force->kspace->execution_space,force->kspace->datamask_read);
     force->kspace->compute(eflag,vflag);
     lmp->kokkos->auto_sync = prev_auto_sync;
     atomKK->modified(force->kspace->execution_space,~(~force->kspace->datamask_modify|(F_MASK | ENERGY_MASK | VIRIAL_MASK)));
@@ -260,7 +296,7 @@ void ThirdOrderKokkos::update_force()
     // Kokkos host view, which is the one that matches f_merge_copy in value
     // type and layout
 
-    if (atomKK->k_f.NEED_TRANSFORM) {
+    if (decltype(atomKK->k_f)::NEED_TRANSFORM) {
       auto h_f_kk = atomKK->k_f.view_hostkk();
       auto h_f_legacy = atomKK->k_f.view_host();
       Kokkos::parallel_for(Kokkos::RangePolicy<LMPHostType>(0,atomKK->k_f.extent(0)),
@@ -272,7 +308,12 @@ void ThirdOrderKokkos::update_force()
     atomKK->k_f.clear_sync_state(); // special case
     atomKK->k_f.modify_device();
   }
-  if (n_pre_reverse) {
+
+  // host and device forces are merged, so sync() and modified() may touch them again
+
+  exclude_guard.release();
+
+  if (modify->has_fixes(FixConst::PRE_REVERSE)) {
     modify->pre_reverse(eflag,vflag);
     timer->stamp(Timer::MODIFY);
   }
@@ -282,7 +323,7 @@ void ThirdOrderKokkos::update_force()
   }
   // force modifications
 
-  if (n_post_force) {
+  if (modify->has_fixes(FixConst::POST_FORCE_ANY)) {
     modify->post_force(vflag);
     timer->stamp(Timer::MODIFY);
   }

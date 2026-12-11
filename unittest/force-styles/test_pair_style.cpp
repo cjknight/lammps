@@ -24,6 +24,7 @@
 #include "atom.h"
 #include "compute.h"
 #include "domain.h"
+#include "fix.h"
 #include "force.h"
 #include "info.h"
 #include "input.h"
@@ -101,15 +102,26 @@ LAMMPS *init_lammps(LAMMPS::argv &args, const TestConfig &cfg, const bool newton
     // check if prerequisite styles are available
     Info *info = new Info(lmp);
     int nfail  = 0;
+    // with the OPENMP package, the plain prerequisite styles are sufficient.
+    // LAMMPS falls back to the plain variant of styles without an /omp variant,
+    // and testing those in combination with threaded styles and fix omp is
+    // useful, too (e.g. hybrid pair styles, fixes, or extra per-atom forces).
+    const bool omp_suffix = lmp->suffix_enable && (std::string(lmp->suffix) == "omp");
     for (const auto &prerequisite : cfg.prerequisites) {
         std::string style = prerequisite.second;
 
-        // this is a test for pair styles, so if the suffixed
-        // version is not available, there is no reason to test.
-        if (prerequisite.first == "pair") {
+        if (!omp_suffix && (prerequisite.first == "pair")) {
+            // this is a test for pair styles, so if the suffixed
+            // version is not available, there is no reason to test.
+            // hybrid pair styles work with the suffixed variants of their
+            // sub-styles, which are listed as prerequisites as well. only
+            // KOKKOS requires a suffixed variant of the hybrid style itself.
             if (lmp->suffix_enable) {
-                style += "/";
-                style += lmp->suffix;
+                const std::string suffix = lmp->suffix;
+                if (!utils::strmatch(style, "^hybrid") || (suffix == "kk")) {
+                    style += "/";
+                    style += suffix;
+                }
             }
         }
 
@@ -322,9 +334,7 @@ void generate_yaml_file(const char *outfile, const TestConfig &config)
 
     // init_stress
     auto *stress = lmp->force->pair->virial;
-    // avoid false positives on tiny stresses. force to zero instead.
-    for (int i = 0; i < 6; ++i)
-        if (fabs(stress[i]) < 1.0e-13) stress[i] = 0.0;
+    zero_small_stress(stress);
     block = fmt::format("{:23.16e} {:23.16e} {:23.16e} {:23.16e} {:23.16e} {:23.16e}", stress[0],
                         stress[1], stress[2], stress[3], stress[4], stress[5]);
     writer.emit_block("init_stress", block);
@@ -361,9 +371,7 @@ void generate_yaml_file(const char *outfile, const TestConfig &config)
 
     // run_stress
     stress = lmp->force->pair->virial;
-    // avoid false positives on tiny stresses. force to zero instead.
-    for (int i = 0; i < 6; ++i)
-        if (fabs(stress[i]) < 1.0e-13) stress[i] = 0.0;
+    zero_small_stress(stress);
     block = fmt::format("{:23.16e} {:23.16e} {:23.16e} {:23.16e} {:23.16e} {:23.16e}", stress[0],
                         stress[1], stress[2], stress[3], stress[4], stress[5]);
     writer.emit_block("run_stress", block);
@@ -426,6 +434,9 @@ TEST(PairStyle, plain)
     const int nlocal = lmp->atom->nlocal;
     ASSERT_EQ(lmp->atom->natoms, nlocal);
 
+    // newton pair off here comes from the yaml file; keep it for the restarts
+    const bool forced_newton_off = (lmp->force->newton_pair == 0);
+
     double epsilon = test_config.epsilon;
     // relax test precision when using pppm and single precision FFTs
 #if defined(FFT_SINGLE)
@@ -455,8 +466,7 @@ TEST(PairStyle, plain)
     EXPECT_STRESS("run_stress (newton on)", pair->virial, test_config.run_stress, epsilon);
 
     stats.reset();
-    int id        = lmp->modify->find_compute("sum");
-    double energy = lmp->modify->compute[id]->compute_scalar();
+    double energy = lmp->modify->get_compute_by_id("sum")->compute_scalar();
     EXPECT_FP_LE_WITH_EPS(pair->eng_vdwl, test_config.run_vdwl, epsilon);
     EXPECT_FP_LE_WITH_EPS(pair->eng_coul, test_config.run_coul, epsilon);
     // skip comparing per-atom energy with total energy for "kim" and "in.conp"
@@ -501,8 +511,7 @@ TEST(PairStyle, plain)
         EXPECT_STRESS("run_stress (newton off)", pair->virial, test_config.run_stress, epsilon);
 
         stats.reset();
-        id     = lmp->modify->find_compute("sum");
-        energy = lmp->modify->compute[id]->compute_scalar();
+        energy = lmp->modify->get_compute_by_id("sum")->compute_scalar();
         EXPECT_FP_LE_WITH_EPS(pair->eng_vdwl, test_config.run_vdwl, epsilon);
         EXPECT_FP_LE_WITH_EPS(pair->eng_coul, test_config.run_coul, epsilon);
         // skip comparing per-atom energy with total energy for "kim"
@@ -512,7 +521,7 @@ TEST(PairStyle, plain)
     }
 
     if (!verbose) ::testing::internal::CaptureStdout();
-    restart_lammps(lmp, test_config);
+    restart_lammps(lmp, test_config, false, !forced_newton_off);
     if (!verbose) ::testing::internal::GetCapturedStdout();
 
     pair = lmp->force->pair;
@@ -532,7 +541,7 @@ TEST(PairStyle, plain)
     // the "nofdotr" token in skip_tests.
     if ((test_config.pair_style != "rann") && !test_config.skip_tests.count("nofdotr")) {
         if (!verbose) ::testing::internal::CaptureStdout();
-        restart_lammps(lmp, test_config, true);
+        restart_lammps(lmp, test_config, true, !forced_newton_off);
         if (!verbose) ::testing::internal::GetCapturedStdout();
 
         pair = lmp->force->pair;
@@ -584,8 +593,7 @@ TEST(PairStyle, plain)
         EXPECT_STRESS("run_stress (r-RESPA)", pair->virial, test_config.run_stress, epsilon);
 
         stats.reset();
-        id     = lmp->modify->find_compute("sum");
-        energy = lmp->modify->compute[id]->compute_scalar();
+        energy = lmp->modify->get_compute_by_id("sum")->compute_scalar();
         EXPECT_FP_LE_WITH_EPS(pair->eng_vdwl, test_config.run_vdwl, epsilon);
         EXPECT_FP_LE_WITH_EPS(pair->eng_coul, test_config.run_coul, epsilon);
         EXPECT_FP_LE_WITH_EPS((pair->eng_vdwl + pair->eng_coul), energy, epsilon);
@@ -637,6 +645,9 @@ TEST(PairStyle, omp)
     const int nlocal = lmp->atom->nlocal;
     ASSERT_EQ(lmp->atom->natoms, nlocal);
 
+    // see the comment on the same flag in the "plain" test case
+    const bool forced_newton_off = (lmp->force->newton_pair == 0);
+
     // relax error a bit for OPENMP package
     double epsilon = 5.0 * test_config.epsilon;
     // relax test precision when using pppm and single precision FFTs
@@ -667,8 +678,7 @@ TEST(PairStyle, omp)
     EXPECT_STRESS("run_stress (newton on)", pair->virial, test_config.run_stress, 10 * epsilon);
 
     stats.reset();
-    int id        = lmp->modify->find_compute("sum");
-    double energy = lmp->modify->compute[id]->compute_scalar();
+    double energy = lmp->modify->get_compute_by_id("sum")->compute_scalar();
     EXPECT_FP_LE_WITH_EPS(pair->eng_vdwl, test_config.run_vdwl, epsilon);
     EXPECT_FP_LE_WITH_EPS(pair->eng_coul, test_config.run_coul, epsilon);
     EXPECT_FP_LE_WITH_EPS((pair->eng_vdwl + pair->eng_coul), energy, epsilon);
@@ -711,8 +721,7 @@ TEST(PairStyle, omp)
                       10 * epsilon);
 
         stats.reset();
-        id     = lmp->modify->find_compute("sum");
-        energy = lmp->modify->compute[id]->compute_scalar();
+        energy = lmp->modify->get_compute_by_id("sum")->compute_scalar();
         EXPECT_FP_LE_WITH_EPS(pair->eng_vdwl, test_config.run_vdwl, epsilon);
         EXPECT_FP_LE_WITH_EPS(pair->eng_coul, test_config.run_coul, epsilon);
         EXPECT_FP_LE_WITH_EPS((pair->eng_vdwl + pair->eng_coul), energy, epsilon);
@@ -725,7 +734,7 @@ TEST(PairStyle, omp)
 
     if (!test_config.skip_tests.count("nofdotr")) {
         if (!verbose) ::testing::internal::CaptureStdout();
-        restart_lammps(lmp, test_config, true);
+        restart_lammps(lmp, test_config, true, !forced_newton_off);
         if (!verbose) ::testing::internal::GetCapturedStdout();
 
         pair = lmp->force->pair;
@@ -853,8 +862,7 @@ static void run_kokkos_test(LAMMPS::argv &args, bool newton = true)
     EXPECT_STRESS("run_stress (newton on)", pair->virial, test_config.run_stress, 10 * epsilon);
 
     stats.reset();
-    int id        = lmp->modify->find_compute("sum");
-    double energy = lmp->modify->compute[id]->compute_scalar();
+    double energy = lmp->modify->get_compute_by_id("sum")->compute_scalar();
     EXPECT_FP_LE_WITH_EPS(pair->eng_vdwl, test_config.run_vdwl, epsilon);
     EXPECT_FP_LE_WITH_EPS(pair->eng_coul, test_config.run_coul, epsilon);
     EXPECT_FP_LE_WITH_EPS((pair->eng_vdwl + pair->eng_coul), energy, epsilon);
@@ -897,8 +905,7 @@ static void run_kokkos_test(LAMMPS::argv &args, bool newton = true)
                       10 * epsilon);
 
         stats.reset();
-        id     = lmp->modify->find_compute("sum");
-        energy = lmp->modify->compute[id]->compute_scalar();
+        energy = lmp->modify->get_compute_by_id("sum")->compute_scalar();
         EXPECT_FP_LE_WITH_EPS(pair->eng_vdwl, test_config.run_vdwl, epsilon);
         EXPECT_FP_LE_WITH_EPS(pair->eng_coul, test_config.run_coul, epsilon);
         EXPECT_FP_LE_WITH_EPS((pair->eng_vdwl + pair->eng_coul), energy, epsilon);
@@ -1511,8 +1518,7 @@ TEST(PairStyle, gpu)
     EXPECT_STRESS("run_stress (newton off)", pair->virial, test_config.run_stress, 10 * epsilon);
 
     stats.reset();
-    auto id     = lmp->modify->find_compute("sum");
-    auto energy = lmp->modify->compute[id]->compute_scalar();
+    auto energy = lmp->modify->get_compute_by_id("sum")->compute_scalar();
     EXPECT_FP_LE_WITH_EPS(pair->eng_vdwl, test_config.run_vdwl, epsilon);
     EXPECT_FP_LE_WITH_EPS(pair->eng_coul, test_config.run_coul, epsilon);
     EXPECT_FP_LE_WITH_EPS((pair->eng_vdwl + pair->eng_coul), energy, epsilon);
@@ -1600,8 +1606,7 @@ TEST(PairStyle, intel)
     EXPECT_STRESS("run_stress", pair->virial, test_config.run_stress, 10 * epsilon);
 
     stats.reset();
-    int id        = lmp->modify->find_compute("sum");
-    double energy = lmp->modify->compute[id]->compute_scalar();
+    double energy = lmp->modify->get_compute_by_id("sum")->compute_scalar();
     EXPECT_FP_LE_WITH_EPS(pair->eng_vdwl, test_config.run_vdwl, epsilon);
     EXPECT_FP_LE_WITH_EPS(pair->eng_coul, test_config.run_coul, epsilon);
 
@@ -1652,6 +1657,9 @@ TEST(PairStyle, opt)
     const int nlocal = lmp->atom->nlocal;
     ASSERT_EQ(lmp->atom->natoms, nlocal);
 
+    // see the comment on the same flag in the "plain" test case
+    const bool forced_newton_off = (lmp->force->newton_pair == 0);
+
     // relax error a bit for OPT package
     double epsilon = 2.0 * test_config.epsilon;
     // relax test precision when using pppm and single precision FFTs
@@ -1680,8 +1688,7 @@ TEST(PairStyle, opt)
     EXPECT_STRESS("run_stress", pair->virial, test_config.run_stress, 10 * epsilon);
 
     stats.reset();
-    int id        = lmp->modify->find_compute("sum");
-    double energy = lmp->modify->compute[id]->compute_scalar();
+    double energy = lmp->modify->get_compute_by_id("sum")->compute_scalar();
     EXPECT_FP_LE_WITH_EPS(pair->eng_vdwl, test_config.run_vdwl, epsilon);
     EXPECT_FP_LE_WITH_EPS(pair->eng_coul, test_config.run_coul, epsilon);
     EXPECT_FP_LE_WITH_EPS((pair->eng_vdwl + pair->eng_coul), energy, epsilon);
@@ -1693,7 +1700,7 @@ TEST(PairStyle, opt)
 
     if (!test_config.skip_tests.count("nofdotr")) {
         if (!verbose) ::testing::internal::CaptureStdout();
-        restart_lammps(lmp, test_config, true);
+        restart_lammps(lmp, test_config, true, !forced_newton_off);
         if (!verbose) ::testing::internal::GetCapturedStdout();
 
         pair = lmp->force->pair;
@@ -1713,6 +1720,96 @@ TEST(PairStyle, opt)
     cleanup_lammps(lmp, test_config);
     if (!verbose) ::testing::internal::GetCapturedStdout();
 };
+
+// compare the forces with finite differences of the energy from fix numdiff,
+// for styles with the "numdiff" tag; errors are normalized by the RMS force
+
+static constexpr double NUMDIFF_EPSILON = 1.0e-6;
+
+static void run_numdiff_test(LAMMPS::argv &args)
+{
+    ::testing::internal::CaptureStdout();
+    LAMMPS *lmp = nullptr;
+    try {
+        lmp = init_lammps(args, test_config, true);
+    } catch (std::exception &e) {
+        std::string output = ::testing::internal::GetCapturedStdout();
+        if (verbose) std::cout << output;
+        FAIL() << e.what();
+    }
+    std::string output = ::testing::internal::GetCapturedStdout();
+    if (verbose) std::cout << output;
+
+    if (!lmp) {
+        std::cerr << "One or more prerequisite styles are not available "
+                     "in this LAMMPS configuration:\n";
+        for (auto &prerequisite : test_config.prerequisites) {
+            std::cerr << prerequisite.first << "_style " << prerequisite.second << "\n";
+        }
+        GTEST_SKIP();
+    }
+
+    EXPECT_THAT(output, StartsWith("LAMMPS ("));
+    EXPECT_THAT(output, HasSubstr("Loop time"));
+
+    // abort if running in parallel and not all atoms are local
+    const int nlocal = lmp->atom->nlocal;
+    ASSERT_EQ(lmp->atom->natoms, nlocal);
+
+    if (!verbose) ::testing::internal::CaptureStdout();
+    lmp->input->one("fix diff all numdiff 2 6.05504e-6");
+    lmp->input->one("run 2 post no");
+    if (!verbose) ::testing::internal::GetCapturedStdout();
+    Fix *ifix = lmp->modify->get_fix_by_id("diff");
+    ASSERT_NE(ifix, nullptr);
+
+    double **f1 = lmp->atom->f;
+    double **f2 = ifix->array_atom;
+    double fscale = 0.0;
+    for (int i = 0; i < nlocal; ++i)
+        fscale += f2[i][0] * f2[i][0] + f2[i][1] * f2[i][1] + f2[i][2] * f2[i][2];
+    fscale = sqrt(fscale / (3.0 * nlocal));
+    ASSERT_GT(fscale, 0.0);
+
+    const double epsilon = NUMDIFF_EPSILON;
+    ErrorStats stats;
+    SCOPED_TRACE("EXPECT FORCES: numdiff");
+    for (int i = 0; i < nlocal; ++i) {
+        for (int k = 0; k < 3; ++k) {
+            const double err = fabs(f1[i][k] - f2[i][k]) / fscale;
+            stats.add(err);
+            EXPECT_LE(err, epsilon) << "atom " << lmp->atom->tag[i] << " component " << k
+                                    << ": force " << f1[i][k] << " numdiff " << f2[i][k];
+        }
+    }
+    if (print_stats) std::cerr << "numdiff  stats: " << stats << " epsilon: " << epsilon << "\n";
+
+    if (!verbose) ::testing::internal::CaptureStdout();
+    cleanup_lammps(lmp, test_config);
+    if (!verbose) ::testing::internal::GetCapturedStdout();
+}
+
+TEST(PairStyle, numdiff)
+{
+    if (!Info::has_package("EXTRA-FIX")) GTEST_SKIP();
+    if (!test_config.has_tag("numdiff")) GTEST_SKIP();
+    if (test_config.skip_tests.count(test_info_->name())) GTEST_SKIP();
+
+    LAMMPS::argv args = {"PairStyle", "-log", "none", "-echo", "screen", "-nocite"};
+    run_numdiff_test(args);
+}
+
+TEST(PairStyle, numdiff_omp)
+{
+    if (!Info::has_package("EXTRA-FIX")) GTEST_SKIP();
+    if (!Info::has_package("OPENMP")) GTEST_SKIP();
+    if (!test_config.has_tag("numdiff")) GTEST_SKIP();
+    if (test_config.skip_tests.count(test_info_->name())) GTEST_SKIP();
+
+    LAMMPS::argv args = {"PairStyle", "-log", "none", "-echo", "screen", "-nocite",
+                         "-pk",       "omp",  "4",    "-sf",   "omp"};
+    run_numdiff_test(args);
+}
 
 TEST(PairStyle, single)
 {
