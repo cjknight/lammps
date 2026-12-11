@@ -40,6 +40,12 @@ namespace LAMMPS_NS {
 // as one harmonic model with K - K_s and f_ref - f_s,ref. With "middle M" (graft only) there are
 // three levels, as the Python prototype's graft3: F_h on the inner substeps, the student's
 // anharmonic part F_s - F_hs as M middle steps per timestep, the teacher's remainder outermost.
+// "mollify yes" (MOLLY, not with middle): the outer force is evaluated at mollified positions
+// A(x) = x + D F_in(x), D = per-atom (1 - sinc(dt Omega_i)) / (m_i Omega_i^2), Omega_i^2 from the
+// inner model's on-site block K_ii at the reference, and applied as A'(x)^T (F - F_in)(A(x)),
+// A' = I - D H_in(x) (Hessian-vector product of the inner force by central differences): the
+// dynamics of the potential V_in(x) + V_slow(A(x)), so still Hamiltonian, with the fast motion
+// filtered out of the outer impulses. f_ID[1] = V_in(x) - V_in(A), add it to etotal for NVE checks.
 
 class FixBAOABHRespa : public FixBAOABTetherBase {
  public:
@@ -51,6 +57,10 @@ class FixBAOABHRespa : public FixBAOABTetherBase {
   void setup(int) override;
   void initial_integrate(int) override;
   void final_integrate() override;
+  int setmask() override;
+  void pre_force(int) override;
+  void post_force(int) override;
+  double compute_vector(int) override;
   double memory_usage() override;
 
  private:
@@ -74,6 +84,16 @@ class FixBAOABHRespa : public FixBAOABTetherBase {
   // outer remainder (force - fast force) and middle force: sums of squares and counts by type
   std::vector<double> rem2, mid2;
   std::vector<bigint> remn;
+
+  // mollify
+  int moll;
+  std::vector<double> mdblk;                 // D by atom ID, 9 each (symmetric 3x3)
+  std::vector<double> mxsave, mfx, mda;      // x (owned + ghost), F_in(x), A(x) - x (owned)
+  bigint fin_x_step;                         // step whose pre_force left fin at the current x
+  bool moll_active;                          // pre_force moved the atoms to A(x)
+  double moll_ec;                            // V_in(x) - V_in(A(x)) from the last post_force
+  void moll_setup(const HModel &);
+  void moll_place(const std::vector<double> *, double);
 
   // student
   std::string student_name;

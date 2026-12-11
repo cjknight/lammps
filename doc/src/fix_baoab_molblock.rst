@@ -16,7 +16,7 @@ Syntax
 * damp = damping parameter (time units)
 * seed = random number seed (positive integer)
 * the *theta* and *refresh* keywords must be given
-* keyword = *theta* or *refresh* or *heff_samples* or *gamma_soft* or *eps* or *inner* or *bonds* or *verbose*
+* keyword = *theta* or *refresh* or *heff_samples* or *gamma_soft* or *eps* or *inner* or *bonds* or *student* or *verbose*
 
   .. parsed-literal::
 
@@ -34,6 +34,13 @@ Syntax
        *bonds* value = *data* or *detect*
          *data* = use the bonds and angles of the data file
          *detect* = find the bonds and angles from the measured second derivatives
+       *student* values = *fit* or D a r0 K theta0
+         *fit* = fit the parameters below during the run
+         D = Morse well depth of every bond (energy units)
+         a = Morse range parameter of every bond (1/distance units)
+         r0 = Morse equilibrium distance of every bond (distance units)
+         K = angle force constant (energy units)
+         theta0 = equilibrium angle (degrees)
        *verbose* value = *yes* or *no*
 
 Examples
@@ -166,6 +173,39 @@ distribution functions and the diffusion coefficient of a 0.5 fs
 velocity-Verlet reference within the statistical uncertainty of 20 ps runs
 with three random seeds.
 
+.. versionadded:: TBD
+
+The *student* keyword replaces the harmonic fast model of molecules of up
+to 5 atoms by an anharmonic one: a Morse potential
+:math:`D [1 - e^{-a (r - r_0)}]^2` for every bond and
+:math:`K (\theta - \theta_0)^2` for every angle.  Linear bends and the
+terms of larger molecules keep the harmonic model, and the number of
+substeps is still chosen from the harmonic force constants.  With *fit*,
+the parameters are determined during the run, one set per bond type
+(pair of atom types) and per angle type (atom types of the vertex and of
+the two ends): every timestep, the force on each bond length and bond
+angle, obtained from the full force on the atoms of the molecule, is
+collected in bins of the coordinate, and the Morse and angle parameters
+are fitted to the bin averages at each of the first 10 steps and then
+every *refresh* steps.  A fit that does not succeed keeps the previous
+parameters.  The fitted values are printed to the screen and log file
+after the first and the tenth fit (and at every fit with *verbose yes*).
+Because the fitted force is the total force on each coordinate, the
+fitted potential includes the average effect of the surrounding
+molecules.  This matters for machine-learned potentials, whose bond
+potential can be strongly anharmonic at thermal amplitudes.  For water,
+carbon dioxide and nitrogen described by the MACE-MP-0b3 potential, the
+harmonic model gave no stable timestep above 2 fs for water and failed at
+6 fs for carbon dioxide; with *student fit* and the thermostat switched
+off, the total energy was conserved at 2 fs for water, 6 fs for carbon
+dioxide and 10 fs for nitrogen.  For water at larger timesteps the
+hydrogen-bond forces of neighboring molecules, which the fast model does
+not contain, act at the frequencies of the molecular vibrations: a 3 fs
+timestep then heats the system without a thermostat, and keeps the
+target temperature only with a damping time *damp* of 2 ps or less.
+All bonds and angles of a type present during the run must be present at
+its start.
+
 The *verbose* keyword prints, at every refresh, the number of
 molecules and fast coordinates (or, with *heff_samples* > 0, the number
 of molecules whose force constants were updated or kept), the fastest
@@ -230,7 +270,10 @@ With a pair style that cannot compute the force on a single atom (most
 many-body potentials), the force constants are measured by displacing one
 atom at a time and recomputing all forces.  This takes 6 force
 evaluations per atom for each measurement and is supported on one
-processor only.
+processor only.  The response of the bonded partners is then read from
+the pair neighbor list, so bonded atoms must stay in it with full weight:
+such a pair style requires *special_bonds lj/coul 1.0 1.0 1.0* (which a
+machine-learned potential needs anyway, so that it sees the bonded pairs).
 
 This fix is part of the TETHER package.  It is only enabled if LAMMPS
 was built with that package.  See the :doc:`Build package
@@ -248,4 +291,4 @@ Default
 """""""
 
 *heff_samples* = 0, *gamma_soft* = 1/*damp*, *eps* = :math:`10^{-4}` times
-the neighbor skin, *inner* = 0, *verbose* = *no*.
+the neighbor skin, *inner* = 0, no *student* (harmonic fast model), *verbose* = *no*.

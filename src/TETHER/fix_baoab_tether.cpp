@@ -3688,7 +3688,7 @@ void FixBAOABTether::apply_modal_filter_and_backreaction()
   // "if (force->newton) comm->reverse_comm()", this loop writes directly
   // into f[j] itself regardless of the pair style's newton setting, so it
   // always needs the trip home.
-  comm->reverse_comm();
+  host_reverse_comm();
 }
 
 /* ---------------------------------------------------------------------- */
@@ -3720,7 +3720,7 @@ void FixBAOABTether::force_moll()
     x[i][2] = c[i][2];
   }
 
-  comm->forward_comm();
+  host_forward_comm();
 
   recompute_forces_local();
   apply_modal_filter_and_backreaction();
@@ -3731,7 +3731,7 @@ void FixBAOABTether::force_moll()
     x[i][1] = xsave[3 * k + 1];
     x[i][2] = xsave[3 * k + 2];
   }
-  comm->forward_comm();
+  host_forward_comm();
 
   // The recompute_forces_local() call above ran at the CLAMPED geometry,
   // so the pair style's global rho[]/fp[] caches are now left reflecting
@@ -3840,7 +3840,7 @@ void FixBAOABTether::compute_force_delta()
 #ifdef LMP_KOKKOS
   if (atomKK) atomKK->modified(Host, X_MASK);
 #endif
-  comm->forward_comm();
+  host_forward_comm();
 
   // raw teacher force at the clamped geometry -- a genuine whole-system
   // compute(), NOT local_partial_force(): intentionally rare (once per
@@ -3866,7 +3866,7 @@ void FixBAOABTether::compute_force_delta()
   teacher_pair->compute(0, 0);
 #endif
   t_teacher_pair += platform::walltime() - t_pair_start;
-  if (force->newton) comm->reverse_comm();
+  if (force->newton) host_reverse_comm();
 #ifdef LMP_KOKKOS
   if (atomKK) atomKK->sync(Host, X_MASK | F_MASK);
 #endif
@@ -3943,7 +3943,7 @@ void FixBAOABTether::compute_force_delta()
 #ifdef LMP_KOKKOS
   if (atomKK) atomKK->modified(Host, X_MASK);
 #endif
-  comm->forward_comm();
+  host_forward_comm();
 
   if (ntotal) memcpy(&f[0][0], fsave.data(), 3 * ntotal * sizeof(double));
 

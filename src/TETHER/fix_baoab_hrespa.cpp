@@ -18,6 +18,8 @@
 #include "error.h"
 #include "force.h"
 #include "kspace.h"
+#include "math_eigen.h"
+#include "memory.h"
 #include "neighbor.h"
 #include "pair.h"
 #include "platform.h"
@@ -33,15 +35,17 @@
 #include <cstring>
 #include <map>
 
+
 using namespace LAMMPS_NS;
+using namespace FixConst;
 
 /* ---------------------------------------------------------------------- */
 
 FixBAOABHRespa::FixBAOABHRespa(LAMMPS *lmp, int narg, char **arg) :
     FixBAOABTetherBase(lmp, narg, arg, "Fix baoab/hrespa"), inner_user(0), nin(1),
     inner_kind(-1), middle(0), cut(0.0), wmax(0.0), eps(0.0), file_in(nullptr), file_out(nullptr),
-    ready(false), natoms_ref(0), fin_step(-1), student(nullptr), n_student_calls(0),
-    n_student_calls_run0(0)
+    ready(false), natoms_ref(0), fin_step(-1), moll(0), fin_x_step(-1), moll_active(false), moll_ec(0.0),
+    student(nullptr), n_student_calls(0), n_student_calls_run0(0)
 {
   int iarg = 7;
   while (iarg < narg) {
@@ -82,6 +86,10 @@ FixBAOABHRespa::FixBAOABHRespa(LAMMPS *lmp, int narg, char **arg) :
       middle = utils::inumeric(FLERR, arg[iarg + 1], false, lmp);
       if (middle < 0) error->all(FLERR, iarg + 1, "Fix baoab/hrespa middle must be >= 0");
       iarg += 2;
+    } else if (strcmp(arg[iarg], "mollify") == 0) {
+      if (iarg + 2 > narg) utils::missing_cmd_args(FLERR, "fix baoab/hrespa mollify", error);
+      moll = utils::logical(FLERR, arg[iarg + 1], false, lmp);
+      iarg += 2;
     } else if (strcmp(arg[iarg], "inner_force") == 0) {
       if (iarg + 2 > narg) utils::missing_cmd_args(FLERR, "fix baoab/hrespa inner_force", error);
       if (strcmp(arg[iarg + 1], "harmonic") == 0) inner_kind = HARMONIC;
@@ -102,6 +110,11 @@ FixBAOABHRespa::FixBAOABHRespa(LAMMPS *lmp, int narg, char **arg) :
                "student_coeff");
   if ((middle > 0) && (inner_kind != GRAFT))
     error->all(FLERR, "Fix baoab/hrespa middle requires inner_force graft (and a student)");
+  if (moll && (middle > 0))
+    error->all(FLERR, "Fix baoab/hrespa mollify is not available with middle");
+  vector_flag = 1;    // f_ID[1]: the mollify energy term (0 without mollify)
+  size_vector = 1;
+  extvector = 1;
   if ((inner_kind == STUDENT) && file_in)
     error->all(FLERR, "Fix baoab/hrespa inner_force student does not use a harmonic model: "
                "remove read");
@@ -147,6 +160,9 @@ void FixBAOABHRespa::init()
 void FixBAOABHRespa::setup(int /*vflag*/)
 {
   fin_step = -1;
+  fin_x_step = -1;
+  moll_active = false;
+  moll_ec = 0.0;
   n_student_calls_run0 = n_student_calls;
   rem2.assign(atom->ntypes + 1, 0.0);
   mid2.assign(atom->ntypes + 1, 0.0);
@@ -258,6 +274,7 @@ void FixBAOABHRespa::setup_model()
       finish_model(rows, cols, vals, hm);
       if (file_out) write_model(file_out);
       wmax = fastest_frequency(hm);
+      if (moll) moll_setup(hm);    // harmonic, or the graft's curvature (the teacher's K)
     }
 
     // the student's harmonic model at the same reference: the substep size for inner_force
@@ -271,6 +288,7 @@ void FixBAOABHRespa::setup_model()
                          "{:.4g} rad/time unit\n", fastest_frequency(hs));
       } else if (inner_kind == STUDENT) {
         wmax = fastest_frequency(hs);
+        if (moll) moll_setup(hs);
         hm = HModel();
       } else {
         // graft = F_h + F_s - F_hs: one harmonic model with K - K_s, f_ref - f_s,ref
@@ -382,7 +400,7 @@ void FixBAOABHRespa::build_model_fd(Pair *p, std::vector<double> &fr, std::vecto
                "one, more than half the neighbor skin ({}): start the run closer to it",
                dmax_all, neighbor->skin);
   bool moved = dmax_all > 0.0;
-  if (moved) comm->forward_comm();
+  if (moved) host_forward_comm();
 
   // force of the model being built on the owned atoms at the current positions
   std::vector<double> fo;
@@ -419,7 +437,7 @@ void FixBAOABHRespa::build_model_fd(Pair *p, std::vector<double> &fr, std::vecto
       double x0 = own ? x[it][b] : 0.0;
       for (int s = 0; s < 2; s++) {
         if (own) x[it][b] = x0 + (s == 0 ? e : -e);
-        comm->forward_comm();
+        host_forward_comm();
         evaluate(s == 0 ? fplus : fminus);
       }
       if (own) x[it][b] = x0;
@@ -441,7 +459,7 @@ void FixBAOABHRespa::build_model_fd(Pair *p, std::vector<double> &fr, std::vecto
   if (moved)
     for (int i = 0; i < nlocal; i++)
       for (int a = 0; a < 3; a++) x[i][a] = xsave[3 * i + a];
-  comm->forward_comm();
+  host_forward_comm();
   if (ntotal) memcpy(&f[0][0], fsave.data(), 3 * ntotal * sizeof(double));
   restore_charges(qsave);
   restore_accumulators(esave);
@@ -820,7 +838,7 @@ void FixBAOABHRespa::initial_integrate(int /*vflag*/)
           x[i][a] += h * v[i][a];
         }
       }
-      comm->forward_comm();
+      host_forward_comm();
       inner_force();
       for (int i = 0; i < nlocal; i++) {
         double mi = rmass ? rmass[i] : mass[type[i]];
@@ -851,7 +869,8 @@ void FixBAOABHRespa::final_integrate()
 
   // unless the atoms were reneighbored (which may reorder them), the fast forces from the end of
   // the substeps are at the current positions
-  if ((fin_step != -2) || (neighbor->ago == 0) || ((int) fin.size() != 3 * nlocal)) {
+  bool fresh = (fin_x_step == update->ntimestep) && ((int) fin.size() == 3 * nlocal);
+  if (!fresh && ((fin_step != -2) || (neighbor->ago == 0) || ((int) fin.size() != 3 * nlocal))) {
     inner_force();
     if (middle > 0) middle_force();
   }
@@ -871,4 +890,138 @@ void FixBAOABHRespa::final_integrate()
           fmid[3 * i + 2] * fmid[3 * i + 2];
     remn[t]++;
   }
+}
+
+/* ----------------------------------------------------------------------
+   mollify (MOLLY; Izaguirre, Reich and Skeel, J. Chem. Phys. 110, 9853 (1999), with the per-atom
+   filter of the inner model's on-site blocks): the outer force is A'(x)^T (F - F_in)(A(x)) with
+     A(x) = x + D F_in(x),   D_i = dt^2 h(dt^2 Omega_i^2) / m_i,   h(z) = (1 - sinc(sqrt z)) / z,
+   Omega_i^2 = K_ii / m_i (eigenvalues clipped at 0; h(0) = 1/6). For a single harmonic atom with
+   F_in = -K_ii (x - c) this is A = c + sinc(dt Omega_i) (x - c), the averaging filter of the
+   impulse method; in general it needs no center. A' = I - D H_in(x), so A'^T g = g - H_in D g,
+   the product taken by central differences of F_in (exact for a harmonic inner model). The
+   force is the gradient of V_in(x) + V_slow(A(x)): the dynamics stay Hamiltonian.
+------------------------------------------------------------------------- */
+
+void FixBAOABHRespa::moll_setup(const HModel &m)
+{
+  bigint N = natoms_ref;
+  double dt = update->dt, conv = force->ftm2v;
+  mdblk.assign(9 * (N + 1), 0.0);
+  double zmax = 0.0;
+  for (bigint i = 1; i <= N; i++) {
+    double K[3][3] = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+    for (bigint k = m.rowptr[i]; k < m.rowptr[i + 1]; k++)
+      if (m.col[k] == (tagint) i)
+        for (int a = 0; a < 3; a++)
+          for (int b = 0; b < 3; b++) K[a][b] = 0.5 * (m.K[9 * k + 3 * a + b] + m.K[9 * k + 3 * b + a]);
+    double ev[3], V[3][3];
+    MathEigen::jacobi3(K, ev, V);
+    double mi = mass_id[i], hz[3];
+    for (int e = 0; e < 3; e++) {
+      double z = MAX(ev[e], 0.0) * conv / mi * dt * dt;
+      zmax = MAX(zmax, z);
+      double r = sqrt(z);
+      hz[e] = (z < 1.0e-4) ? (1.0 / 6.0 - z / 120.0) : (1.0 - sin(r) / r) / z;
+    }
+    // V holds the eigenvectors in its columns
+    for (int a = 0; a < 3; a++)
+      for (int b = 0; b < 3; b++) {
+        double t = 0.0;
+        for (int e = 0; e < 3; e++) t += V[a][e] * hz[e] * V[b][e];
+        mdblk[9 * i + 3 * a + b] = t * dt * dt * conv / mi;
+      }
+  }
+  if (comm->me == 0)
+    utils::logmesg(lmp, "  baoab/hrespa: mollify, per-atom filter from the inner model's on-site "
+                   "blocks, largest dt * Omega {:.3f} (sinc {:.3f})\n", sqrt(zmax),
+                   zmax > 0.0 ? sin(sqrt(zmax)) / sqrt(zmax) : 1.0);
+}
+
+int FixBAOABHRespa::setmask()
+{
+  int mask = FixBAOAB::setmask();
+  if (moll) mask |= PRE_FORCE | POST_FORCE;
+  return mask;
+}
+
+// owned atoms to mxsave + s * d (d: 3 per owned atom; nullptr: back to mxsave), ghosts updated
+void FixBAOABHRespa::moll_place(const std::vector<double> *d, double s)
+{
+  double **x = atom->x;
+  int nlocal = atom->nlocal;
+  for (int i = 0; i < nlocal; i++)
+    for (int a = 0; a < 3; a++) x[i][a] = mxsave[3 * i + a] + (d ? s * (*d)[3 * i + a] : 0.0);
+  host_forward_comm();
+}
+
+// before the force call: fin = F_in(x) (kept for final_integrate), the atoms moved to A(x)
+void FixBAOABHRespa::pre_force(int /*vflag*/)
+{
+  moll_active = false;
+  if (!moll || mdblk.empty()) return;
+  double **x = atom->x;
+  tagint *tag = atom->tag;
+  int nlocal = atom->nlocal, nall = nlocal + atom->nghost;
+  if ((fin_step != -2) || (neighbor->ago == 0) || ((int) fin.size() != 3 * nlocal)) inner_force();
+  mfx = fin;
+  mxsave.resize(3 * (size_t) nall);
+  for (int i = 0; i < nall; i++)
+    for (int a = 0; a < 3; a++) mxsave[3 * i + a] = x[i][a];
+  mda.resize(3 * (size_t) nlocal);
+  for (int i = 0; i < nlocal; i++) {
+    const double *D = &mdblk[9 * tag[i]];
+    for (int a = 0; a < 3; a++)
+      mda[3 * i + a] = D[3 * a] * mfx[3 * i] + D[3 * a + 1] * mfx[3 * i + 1] + D[3 * a + 2] * mfx[3 * i + 2];
+  }
+  moll_place(&mda, 1.0);
+  moll_active = true;
+}
+
+// after the force call (f = F at A(x)): f becomes A'^T (F - F_in)(A) + F_in(x), so that the outer
+// kicks (f - fin) apply the mollified slow force; x is restored
+void FixBAOABHRespa::post_force(int /*vflag*/)
+{
+  if (!moll_active) return;
+  moll_active = false;
+  double **f = atom->f;
+  tagint *tag = atom->tag;
+  int nlocal = atom->nlocal;
+  // slow force at A
+  inner_force();
+  std::vector<double> fa = fin, g(3 * (size_t) nlocal), u(3 * (size_t) nlocal), fp;
+  for (int k = 0; k < 3 * nlocal; k++) g[k] = f[k / 3][k % 3] - fin[k];
+  for (int i = 0; i < nlocal; i++) {
+    const double *D = &mdblk[9 * tag[i]];
+    for (int a = 0; a < 3; a++)
+      u[3 * i + a] = D[3 * a] * g[3 * i] + D[3 * a + 1] * g[3 * i + 1] + D[3 * a + 2] * g[3 * i + 2];
+  }
+  // -H_in(x) u = (F_in(x + e u) - F_in(x - e u)) / (2 e); u is of the size of A - x, a small
+  // fraction of it keeps the difference in the harmonic range of the inner force
+  const double e = 0.01;
+  moll_place(&u, e);
+  inner_force();
+  fp = fin;
+  moll_place(&u, -e);
+  inner_force();
+  for (int k = 0; k < 3 * nlocal; k++) f[k / 3][k % 3] = g[k] + (fp[k] - fin[k]) / (2.0 * e) + mfx[k];
+  // V_in(x) - V_in(A) by Simpson's rule along A -> x (exact for a cubic inner potential), for f_ID[1]
+  moll_place(&mda, 0.5);
+  inner_force();
+  double ec = 0.0;
+  for (int k = 0; k < 3 * nlocal; k++) ec += (fa[k] + 4.0 * fin[k] + mfx[k]) * mda[k] / 6.0;
+  MPI_Allreduce(&ec, &moll_ec, 1, MPI_DOUBLE, MPI_SUM, world);
+  moll_place(nullptr, 0.0);
+  fin = mfx;
+  fin_x_step = update->ntimestep;
+}
+
+// f_ID[1]: V_in(x) - V_in(A(x)) at the positions of the last force call, computed in post_force (no
+// communication here: thermo output runs outside the fix hooks, where KOKKOS does not keep the host and
+// device copies of x and f in step); 0 before the first step of a run. etotal + f_ID[1] is the energy
+// conserved without a thermostat
+double FixBAOABHRespa::compute_vector(int n)
+{
+  if ((n != 0) || !moll) return 0.0;
+  return moll_ec;
 }

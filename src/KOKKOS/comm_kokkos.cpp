@@ -174,6 +174,14 @@ void CommKokkos::forward_comm_device()
 
   k_sendlist.sync<DeviceType>();
 
+  // bring the data to this space before any receive is posted: with comm_x_only the
+  // receives go directly into x, and a later sync (in the pack routines) would copy
+  // the stale host ghost values over data already received
+
+  constexpr auto space = ExecutionSpaceFromDevice<DeviceType>::space;
+  atomKK->sync(space,ghost_velocity ? atomKK->avecKK->datamask_comm_vel
+                                    : atomKK->avecKK->datamask_comm);
+
   if (comm->nprocs == 1 && !ghost_velocity) {
     k_swap.sync<DeviceType>();
     k_swap2.sync<DeviceType>();

@@ -144,6 +144,10 @@ class FixBAOABTetherBase : public FixBAOAB {
   // its whole-system force on the owned atoms at the current positions (ghosts must be current)
   // into out (3 per owned atom); atom->f is left unchanged
   void aux_pair_force(class Pair *p, std::vector<double> &out);
+  // forward (x) and reverse (f) communication for data changed on the host by this fix; with KOKKOS
+  // device communication the received values land on the device only, so they are copied back
+  void host_forward_comm();
+  void host_reverse_comm();
 
   // pair and kspace energies and virials (thermo output of the current step)
   static constexpr int NACCUM = 2 + 6 + 1 + 6;

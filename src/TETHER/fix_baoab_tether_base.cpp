@@ -12,6 +12,7 @@
 
 #include "fix_baoab_tether_base.h"
 
+#include "accelerator_kokkos.h"
 #include "angle.h"
 #include "atom.h"
 #include "bond.h"
@@ -30,6 +31,7 @@
 #include "update.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 
@@ -71,21 +73,53 @@ void FixBAOABTetherBase::force_clear_local()
 void FixBAOABTetherBase::recompute_forces_local()
 {
   n_recompute_calls++;
+#ifdef LMP_KOKKOS
+  // KOKKOS (-k on): the fix works on the host arrays, a KOKKOS style on the device copies, and a
+  // KOKKOS style adds to the device forces. So, as VerletKokkos does around its force calls (and
+  // compute_force_delta() around the teacher): the host positions and the zeroed host forces are
+  // claimed before each style runs, its output is claimed in its own space, and auto_sync brings
+  // it back to the host. Without this a style reads stale positions and adds to stale forces.
+  AtomKokkos *atomKK = lmp->kokkos ? dynamic_cast<AtomKokkos *>(atom) : nullptr;
+  const int prev_auto_sync = lmp->kokkos ? lmp->kokkos->auto_sync : 0;
+  if (lmp->kokkos) lmp->kokkos->auto_sync = 1;
+#endif
   force_clear_local();
+#ifdef LMP_KOKKOS
+  if (atomKK) atomKK->modified(Host, X_MASK | F_MASK);
+#endif
 
-  if (force->pair) force->pair->compute(0, 0);
-  if (force->bond) force->bond->compute(0, 0);
-  if (force->angle) force->angle->compute(0, 0);
-  if (force->dihedral) force->dihedral->compute(0, 0);
-  if (force->improper) force->improper->compute(0, 0);
-  if (force->kspace) force->kspace->compute(0, 0);
+  auto run = [&](auto *style, bool response) {
+    if (!style) return;
+#ifdef LMP_KOKKOS
+    if (atomKK) atomKK->sync(style->execution_space, style->datamask_read);
+#endif
+    if (response)
+      force->pair->compute_kspace_response(0, 0);
+    else
+      style->compute(0, 0);
+#ifdef LMP_KOKKOS
+    if (atomKK) {
+      atomKK->modified(style->execution_space, style->datamask_modify);
+      atomKK->sync(Host, style->datamask_modify);
+    }
+#endif
+  };
+  run(force->pair, false);
+  run(force->bond, false);
+  run(force->angle, false);
+  run(force->dihedral, false);
+  run(force->improper, false);
+  run(force->kspace, false);
   // force term that needs this configuration's kspace solution (charge response of an LES
   // model), exactly as the integrator adds it (Pair::compute_kspace_response())
-  if (force->kspace && force->pair && force->pair->kspace_response_flag)
-    force->pair->compute_kspace_response(0, 0);
+  if (force->kspace && force->pair && force->pair->kspace_response_flag) run(force->pair, true);
 
   if (modify->n_pre_reverse) modify->pre_reverse(0, 0);
-  if (force->newton) comm->reverse_comm();
+  if (force->newton) host_reverse_comm();
+#ifdef LMP_KOKKOS
+  if (atomKK) atomKK->sync(Host, X_MASK | F_MASK);
+  if (lmp->kokkos) lmp->kokkos->auto_sync = prev_auto_sync;
+#endif
 }
 
 /* ---------------------------------------------------------------------- */
@@ -203,7 +237,19 @@ bool FixBAOABTetherBase::partial_force(int i, const double *xtrial, double *fout
   // no per-partner breakdown is available from a whole-system recompute, so
   // the bonded back-reaction is silently absent under force_eval_full, the
   // same documented scope limitation as the c[j] substitution above.
-  if (force_eval_full) return full_system_force(i, xtrial, fout, fneigh, jnum, jlist);
+  if (force_eval_full) {
+    bool ok = full_system_force(i, xtrial, fout, fneigh, jnum, jlist);
+    // fix baoab/molblock (full_force_owner_image) takes the members of a molecule from the bonded
+    // partners: list them, with zero columns. Their whole response is already in the neighbor
+    // columns (a whole-system force includes the bonded terms), so the bonded partners must be in
+    // the neighbor list (special_bonds 1 1 1, checked by the fix).
+    if (full_force_owner_image && bond_tag && bond_fneigh && bond_jnum_out) {
+      double fscratch[3] = {0.0, 0.0, 0.0};
+      partial_force_add_bonded(i, xtrial, fscratch, true, bond_tag, bond_fneigh, bond_jnum_out);
+      for (int k = 0; k < 3 * (*bond_jnum_out); k++) bond_fneigh[k] = 0.0;
+    }
+    return ok;
+  }
 
   if (use_local_partial_force) {
     // Mirror the clamped-center substitution used by the single()-based
@@ -591,8 +637,13 @@ bool FixBAOABTetherBase::full_system_force(int i, const double *xtrial, double *
   x[i][0] = xtrial[0];
   x[i][1] = xtrial[1];
   x[i][2] = xtrial[2];
+#ifdef LMP_KOKKOS
+  // KOKKOS: the device copy (and device-side communication) must see the trial position
+  AtomKokkos *atomKK = lmp->kokkos ? dynamic_cast<AtomKokkos *>(atom) : nullptr;
+  if (atomKK) atomKK->modified(Host, X_MASK);
+#endif
 
-  comm->forward_comm();
+  host_forward_comm();
   recompute_forces_local();
 
   fout[0] = f[i][0];
@@ -606,12 +657,26 @@ bool FixBAOABTetherBase::full_system_force(int i, const double *xtrial, double *
   // (not just the i-j pair), which is the correct quantity for a
   // genuine dF_j/dx_i finite difference -- recompute_forces_local() was
   // just run for the whole local domain, not atom i alone.
+  // with full_force_owner_image, every image of an atom reads the total force of its owned copy,
+  // so in a small box an atom listed more than once would be counted more than once: only its
+  // first entry gets the force, the others zero
+  std::vector<char> seen;
+  if (fneigh && full_force_owner_image) seen.assign(atom->nlocal, 0);
   if (fneigh)
     for (int jj = 0; jj < jnum; jj++) {
       int j = jlist[jj] & NEIGHMASK;
-      if (full_force_owner_image && (j >= atom->nlocal)) {
-        int jo = atom->map(atom->tag[j]);
-        if ((jo >= 0) && (jo < atom->nlocal)) j = jo;
+      if (full_force_owner_image) {
+        if (j >= atom->nlocal) {
+          int jo = atom->map(atom->tag[j]);
+          if ((jo >= 0) && (jo < atom->nlocal)) j = jo;
+        }
+        if (j < atom->nlocal) {
+          if (seen[j]) {
+            fneigh[3 * jj + 0] = fneigh[3 * jj + 1] = fneigh[3 * jj + 2] = 0.0;
+            continue;
+          }
+          seen[j] = 1;
+        }
       }
       fneigh[3 * jj + 0] = f[j][0];
       fneigh[3 * jj + 1] = f[j][1];
@@ -621,10 +686,20 @@ bool FixBAOABTetherBase::full_system_force(int i, const double *xtrial, double *
   x[i][0] = xreal[0];
   x[i][1] = xreal[1];
   x[i][2] = xreal[2];
-  comm->forward_comm();
+#ifdef LMP_KOKKOS
+  if (atomKK) atomKK->modified(Host, X_MASK);
+#endif
+  host_forward_comm();
 
   if (ntotal) memcpy(&f[0][0], fsave.data(), 3 * ntotal * sizeof(double));
   restore_charges(qsave);
+#ifdef LMP_KOKKOS
+  // the restored forces (and charges) replace the probe's on the device too
+  if (atomKK) {
+    atomKK->sync(Host, X_MASK);
+    atomKK->modified(Host, X_MASK | F_MASK | (charges_from_pair() ? Q_MASK : 0));
+  }
+#endif
 
   return true;
 }
@@ -818,6 +893,79 @@ Pair *FixBAOABTetherBase::create_aux_pair(const std::string &name,
   return p;
 }
 
+/* ----------------------------------------------------------------------
+   communication of host-side changes under KOKKOS. Device communication (the default on GPUs) packs
+   from and receives into the device copy and leaves the result there, so the host copy this fix reads
+   is copied back afterwards. The host change must also reach the device BEFORE the communication:
+   CommKokkos::forward_comm_device() posts MPI_Irecv directly into the device positions and only then
+   lets pack_comm_kokkos() sync the device from the host, a copy of all positions (ghosts included)
+   that can overwrite ghost positions already received. On one rank nothing is received, so only
+   runs on several GPU ranks were hit (found 2026-12-10: the finite-difference model of fix
+   baoab/hrespa came out ~12% soft on 2 GPU ranks; exact with comm/forward host).
+------------------------------------------------------------------------- */
+
+void FixBAOABTetherBase::host_forward_comm()
+{
+#ifdef LMP_KOKKOS
+  AtomKokkos *atomKK = lmp->kokkos ? dynamic_cast<AtomKokkos *>(atom) : nullptr;
+  const bool on_device = atomKK && !lmp->kokkos->forward_comm_legacy && !lmp->kokkos->forward_comm_on_host;
+  if (atomKK) atomKK->modified(Host, X_MASK);
+  if (on_device) atomKK->sync(Device, X_MASK);
+#endif
+  comm->forward_comm();
+#ifdef LMP_KOKKOS
+  if (on_device) {
+    atomKK->modified(Device, X_MASK);
+    atomKK->sync(Host, X_MASK);
+  }
+  // TEMPORARY DEBUG (TETHER_COMMCHECK=1): redo the communication on the legacy host path and report how far
+  // the ghost positions from the device path were off
+  static int ncheck = 0;
+  if (on_device && getenv("TETHER_COMMCHECK") && (ncheck < 40)) {
+    ncheck++;
+    int nlocal = atom->nlocal, nall = nlocal + atom->nghost;
+    std::vector<double> xg(3 * (nall - nlocal));
+    for (int i = nlocal; i < nall; i++)
+      for (int a = 0; a < 3; a++) xg[3 * (i - nlocal) + a] = atom->x[i][a];
+    int save = lmp->kokkos->forward_comm_legacy;
+    lmp->kokkos->forward_comm_legacy = 1;
+    comm->forward_comm();
+    lmp->kokkos->forward_comm_legacy = save;
+    atomKK->sync(Host, X_MASK);
+    double dmax = 0.0;
+    int nbad = 0, ibad = -1;
+    for (int i = nlocal; i < nall; i++) {
+      double d = 0.0;
+      for (int a = 0; a < 3; a++) d = MAX(d, fabs(xg[3 * (i - nlocal) + a] - atom->x[i][a]));
+      if (d > 1.0e-12) {
+        nbad++;
+        if (d > dmax) { dmax = d; ibad = i; }
+      }
+    }
+    utils::print(stderr, "COMMCHECK rank {} call {} step {} nlocal {} nghost {} bad {} maxdiff {:.3e} tag {}\n",
+                   comm->me, ncheck, update->ntimestep, nlocal, nall - nlocal, nbad, dmax,
+                   ibad >= 0 ? (long) atom->tag[ibad] : -1L);
+  }
+#endif
+}
+
+void FixBAOABTetherBase::host_reverse_comm()
+{
+#ifdef LMP_KOKKOS
+  AtomKokkos *atomKK = lmp->kokkos ? dynamic_cast<AtomKokkos *>(atom) : nullptr;
+  const bool on_device = atomKK && !lmp->kokkos->reverse_comm_legacy && !lmp->kokkos->reverse_comm_on_host;
+  if (atomKK) atomKK->modified(Host, F_MASK);
+  if (on_device) atomKK->sync(Device, F_MASK);
+#endif
+  comm->reverse_comm();
+#ifdef LMP_KOKKOS
+  if (on_device) {
+    atomKK->modified(Device, F_MASK);
+    atomKK->sync(Host, F_MASK);
+  }
+#endif
+}
+
 void FixBAOABTetherBase::aux_pair_force(Pair *p, std::vector<double> &out)
 {
   double **f = atom->f;
@@ -827,7 +975,7 @@ void FixBAOABTetherBase::aux_pair_force(Pair *p, std::vector<double> &out)
   if (ntotal) memcpy(fsave.data(), &f[0][0], 3 * ntotal * sizeof(double));
   force_clear_local();
   p->compute(0, 0);
-  if (force->newton_pair) comm->reverse_comm();
+  if (force->newton_pair) host_reverse_comm();
   out.resize(3 * nlocal);
   if (nlocal) memcpy(out.data(), &f[0][0], 3 * nlocal * sizeof(double));
   if (ntotal) memcpy(&f[0][0], fsave.data(), 3 * ntotal * sizeof(double));

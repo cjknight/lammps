@@ -35,8 +35,11 @@ class FixBAOABMolblock : public FixBAOABTetherBase {
   FixBAOABMolblock(class LAMMPS *, int, char **);
   ~FixBAOABMolblock() override;
 
+  int setmask() override;
   void init() override;
   void initial_integrate(int) override;
+  void pre_force(int) override;
+  void post_force(int) override;
   void final_integrate() override;
   double memory_usage() override;
   double compute_vector(int) override;
@@ -55,6 +58,36 @@ class FixBAOABMolblock : public FixBAOABTetherBase {
   int heff_samples;      // > 0: refresh by trajectory estimate (EMA time constant, refreshes)
   double gamma_soft;     // thermostat friction (default 1/damp)
   int gamma_soft_was_set;
+  // anharmonic keyword: fast potential of a bond coordinate d = r - r0 gets c3 d^3 + c4 d^4 on top of
+  // the harmonic F (the measured F stays the curvature at r0)
+  double anh_c3, anh_c4;
+  int mb_anh;
+  int mb_anchor_every;    // anchor: 0 once, 1 every step, 2 local (per-bond local stiffness)
+  // student: the fast force is an anharmonic potential instead of the harmonic model:
+  // Morse D [1 - exp(-a (r - r0))]^2 per bond, K (theta - theta0)^2 per angle (theta0 in rad).
+  // mb_student 1: the same given parameters for all bonds and angles; 2 ("student fit"): fitted in
+  // the run per bond class (pair of atom types) and angle class (vertex type, end types) to the
+  // force on the coordinates, phi, of every step (samples binned around the class mean); 3 ("student
+  // fit_curv", TEST): 2 plus a harmonic correction that gives the fast model the force constants F
+  int mb_student;
+  // mollify: the slow force is evaluated with every molecule's internal coordinates s replaced by
+  // s0 + Phi (s - s0), Phi = sinc(dt Omega) over the molecule's fast modes (Omega from F and G), and
+  // applied through the chain rule (mollified impulse method)
+  int mb_moll;
+  bool mb_moll_have;                      // mb_xa / mb_fa hold last step's mollified sample
+  std::vector<double> mb_xsave, mb_xa, mb_fa, mb_phi;
+  double st_D, st_a, st_r0, st_K, st_th0;
+  static constexpr int ST_NB = 160;       // bins per class
+  int st_ncls, st_nfit, st_since;         // classes, fits done, steps since the last fit
+  std::vector<int> st_map;                // class code -> class (-1 unused); bonds, then angles
+  std::vector<int> st_ang;                // per class: 0 bond, 1 angle
+  std::vector<double> st_ref, st_wid;     // per class: bin center, bin width
+  std::vector<double> st_bin;             // per class ST_NB x 3: count, sum (s - ref), sum phi
+  std::vector<double> st_par;             // per class 3: bond D a r0, angle K theta0 -
+  void st_setup();
+  void st_fit();
+  std::vector<double> st_fpool;           // fit_curv: per pair of classes (and q == r or not), mean F
+  void st_pool();
 
   // probe data per atom (owned atoms measured, ghosts filled by forward comm at a refresh)
   std::vector<double> mb_Hown;    // nall x 9: raw symmetrized own block H_ii
@@ -94,17 +127,34 @@ class FixBAOABMolblock : public FixBAOABTetherBase {
     double sprev[MBN], pprev[MBN], dss[MBN][MBN], dps[MBN][MBN];
     bool has_mom = false;                 // averaged moments (finite-difference F as prior)
     double Sss[MBN][MBN], Sps[MBN][MBN];
+    double kl[MBN], bl[MBN];              // anchor local: bond stiffness at the step start, its slope
+    double rs[MBN][5];                    // anchor local: decaying sums of the stiffness fit
   };
+  double mb_local_g(const MBMol &, int, double) const;
+  void mb_moll_filter(const MBMol &, const double (*)[3], double (*)[MBN]) const;
+  int st_class(const MBMol &, int) const;
   int mb_verbose;
   int mb_inner_user, mb_nin;              // user substeps (0 = auto), current substeps
   double mb_wmax;                         // fastest refreshed frequency (1/time)
+  double mb_local_mem;                    // anchor local: fit memory (fs)
+  int mb_local_max;                       // anchor local: coordinate types fitted (0 bonds, 1 + angles)
+  double mb_wloc;                         // anchor local: largest bond stiffness / F_qq this step
   void mb_fast_force(const MBMol &, const double (*)[3], double (*)[3], bool = false) const;
   void mb_ic_eval(const MBMol &, const double (*)[3], double *, double (*)[MBN]) const;
   int mb_stiff_modes(const MBMol &, const double (*)[3]) const;
   void mb_gf_forceconst(MBMol &, const double (*)[3], const double (*)[3]);
   void mb_gf_freqs(MBMol &, const double (*)[3]);
-  void mb_ic_force(const MBMol &, const double (*)[3], const int *, double *, double *) const;
+  void mb_ic_force(const MBMol &, const double (*)[3], const int *, double *, double *,
+                   const double * = nullptr) const;
   void mb_reestimate();
+  double mb_anh_d1(const MBMol &M, int q, double d) const
+  {
+    return (mb_anh && (M.ic_type[q] == 0)) ? d * d * (3.0 * anh_c3 + 4.0 * anh_c4 * d) : 0.0;
+  }
+  double mb_anh_d2(const MBMol &M, int q, double d) const
+  {
+    return (mb_anh && (M.ic_type[q] == 0)) ? d * (6.0 * anh_c3 + 12.0 * anh_c4 * d) : 0.0;
+  }
   void mb_lin_sym(MBMol &, double (*)[MBN]) const;
   void mb_lin_reframe(MBMol &, const double (*)[3]) const;
   bigint mb_last_refresh;

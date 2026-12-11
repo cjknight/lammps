@@ -16,7 +16,7 @@ Syntax
 * damp = damping parameter (time units)
 * seed = random number seed (positive integer)
 * zero or more keyword/value pairs may be appended
-* keyword = *inner* or *cut* or *eps* or *read* or *write* or *student_style* or *student_coeff* or *inner_force* or *middle*
+* keyword = *inner* or *cut* or *eps* or *read* or *write* or *student_style* or *student_coeff* or *inner_force* or *middle* or *mollify*
 
   .. parsed-literal::
 
@@ -40,6 +40,7 @@ Syntax
        *inner_force* value = *harmonic* or *student* or *graft*
        *middle* value = number of middle steps per timestep, must be >= 0
          (0 = two levels; requires *inner_force* *graft* otherwise)
+       *mollify* value = *yes* or *no*
 
 Examples
 """"""""
@@ -144,6 +145,34 @@ applies to the teacher's harmonic model only, and the run must start
 within half the neighbor skin of its reference positions when the
 student's model is built there.
 
+With *mollify* *yes* (not with *middle*), the outer force is mollified
+in the manner of MOLLY (:ref:`Izaguirre <Izaguirre1>`): the force call of
+each timestep is made at the positions
+
+.. math::
+
+   \mathbf{A}(\mathbf{x}) = \mathbf{x} + D\,\mathbf{F}_{in}(\mathbf{x}),
+   \qquad D_i = \frac{\Delta t^2}{m_i}\,h(\Delta t^2 \Omega_i^2),
+   \qquad h(z) = \frac{1 - \sin\sqrt{z}/\sqrt{z}}{z},
+
+where :math:`\mathbf{F}_{in}` is the inner force and
+:math:`\Omega_i^2 = K_{ii}/m_i` comes from the on-site 3x3 block of the
+inner model at the reference (negative eigenvalues are clipped to zero,
+where :math:`h = 1/6`).  For one harmonic atom this moves the atom to the
+center of its well plus :math:`\mathrm{sinc}(\Delta t\,\Omega_i)` times
+its displacement: the fast vibration is filtered out of the positions at
+which the slow force is sampled.  The outer kicks then apply
+:math:`A'(\mathbf{x})^T (\mathbf{F} - \mathbf{F}_{in})(\mathbf{A})`,
+with :math:`A' = I - D H_{in}(\mathbf{x})`; the product with the Hessian
+of the inner force is taken by central differences of the inner force
+(three more inner-force evaluations per timestep).  The resulting force
+is the gradient of :math:`V_{in}(\mathbf{x}) + V_{slow}(\mathbf{A}(\mathbf{x}))`,
+so the method stays symplectic.  The potential energy that LAMMPS reports
+is the teacher's at :math:`\mathbf{A}`; the fix outputs
+:math:`V_{in}(\mathbf{x}) - V_{in}(\mathbf{A})` as its global vector
+(see below), and *etotal* plus it is the energy conserved without a
+thermostat.  The first half kick of a run is not mollified.
+
 Pair styles that set atom charges at every force evaluation (such as
 latent-Ewald machine-learned potentials) are supported: the charges of
 the actual configuration are restored after each finite-difference
@@ -155,7 +184,12 @@ Restart, fix_modify, output, run start/stop, minimize info
 No information about this fix is written to :doc:`binary restart files
 <restart>`; the harmonic model can be saved with *write* and read back
 with *read*.  None of the :doc:`fix_modify <fix_modify>` options apply.
-This fix computes no output quantities.  The *start* and *stop* keywords
+This fix computes a global scalar, the cumulative energy change from the
+thermostat (as :doc:`fix baoab <fix_baoab>`), and a global vector of
+length 1, :math:`V_{in}(\mathbf{x}) - V_{in}(\mathbf{A}(\mathbf{x}))` with
+*mollify* *yes* (evaluated when requested, by Simpson's rule along
+:math:`\mathbf{A} \to \mathbf{x}`) and 0 otherwise; it is extensive, in
+energy units.  The *start* and *stop* keywords
 of the :doc:`run <run>` command ramp the target temperature.  This fix
 is not invoked during :doc:`energy minimization <minimize>`.
 
@@ -185,4 +219,11 @@ Default
 
 *inner* = 0, *cut* = the pair style cutoff, *eps* = 0.001 Angstrom,
 no *read* or *write* file, no student, *inner_force* = *harmonic*
-without a student and *graft* with one, *middle* = 0.
+without a student and *graft* with one, *middle* = 0, *mollify* = *no*.
+
+----------
+
+.. _Izaguirre1:
+
+**(Izaguirre)** J. A. Izaguirre, S. Reich, and R. D. Skeel, J Chem Phys,
+110, 9853 (1999).
