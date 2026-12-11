@@ -31,7 +31,6 @@
 #include "update.h"
 
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 
@@ -895,13 +894,10 @@ Pair *FixBAOABTetherBase::create_aux_pair(const std::string &name,
 
 /* ----------------------------------------------------------------------
    communication of host-side changes under KOKKOS. Device communication (the default on GPUs) packs
-   from and receives into the device copy and leaves the result there, so the host copy this fix reads
-   is copied back afterwards. The host change must also reach the device BEFORE the communication:
-   CommKokkos::forward_comm_device() posts MPI_Irecv directly into the device positions and only then
-   lets pack_comm_kokkos() sync the device from the host, a copy of all positions (ghosts included)
-   that can overwrite ghost positions already received. On one rank nothing is received, so only
-   runs on several GPU ranks were hit (found 2026-12-10: the finite-difference model of fix
-   baoab/hrespa came out ~12% soft on 2 GPU ranks; exact with comm/forward host).
+   from and receives into the device copy, so the host change is pushed to the device first and the
+   result copied back to the host this fix reads. (Multi-GPU-rank runs of this fix were wrong before
+   the 2026-12 sync with upstream develop, which reworked the KOKKOS communication: ghost images of a
+   host-moved atom were not updated by the device forward communication.)
 ------------------------------------------------------------------------- */
 
 void FixBAOABTetherBase::host_forward_comm()
@@ -911,64 +907,12 @@ void FixBAOABTetherBase::host_forward_comm()
   const bool on_device = atomKK && !lmp->kokkos->forward_comm_legacy && !lmp->kokkos->forward_comm_on_host;
   if (atomKK) atomKK->modified(Host, X_MASK);
   if (on_device) atomKK->sync(Device, X_MASK);
-  // TEMPORARY DEBUG (TETHER_COMMCHECK=1): device copy of the positions vs the host before and after
-  static int ncheck = 0;
-  const bool dbg = on_device && getenv("TETHER_COMMCHECK") && (ncheck < 40);
-  double dev_own = 0.0, dev_gh = 0.0;
-  std::vector<double> xgdev;
-  auto devdiff = [&](int i0, int i1, std::vector<double> *keep) {
-    Kokkos::fence();
-    auto hx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), atomKK->k_x.view_device());
-    double dm = 0.0;
-    for (int i = i0; i < i1; i++)
-      for (int a = 0; a < 3; a++) {
-        dm = MAX(dm, fabs(hx(i, a) - atom->x[i][a]));
-        if (keep) keep->push_back(hx(i, a));
-      }
-    return dm;
-  };
-  if (dbg) dev_own = devdiff(0, atom->nlocal, nullptr);
 #endif
   comm->forward_comm();
 #ifdef LMP_KOKKOS
-  if (dbg) dev_gh = devdiff(atom->nlocal, atom->nlocal + atom->nghost, &xgdev);
   if (on_device) {
     atomKK->modified(Device, X_MASK);
     atomKK->sync(Host, X_MASK);
-  }
-  // TEMPORARY DEBUG (TETHER_COMMCHECK=1): redo the communication on the legacy host path and report how far
-  // the ghost positions from the device path were off
-  if (dbg) {
-    ncheck++;
-    int nlocal = atom->nlocal, nall = nlocal + atom->nghost;
-    std::vector<double> xg(3 * (nall - nlocal));
-    for (int i = nlocal; i < nall; i++)
-      for (int a = 0; a < 3; a++) xg[3 * (i - nlocal) + a] = atom->x[i][a];
-    // CommKokkos caches the flag at init(): flip its own copy
-    auto *commKK = dynamic_cast<CommKokkos *>(comm);
-    bool save = commKK->forward_comm_legacy;
-    commKK->forward_comm_legacy = true;
-    comm->forward_comm();
-    commKK->forward_comm_legacy = save;
-    atomKK->sync(Host, X_MASK);
-    double dmax = 0.0, ddev = 0.0;
-    for (int i = nlocal; i < nall; i++)
-      for (int a = 0; a < 3; a++) ddev = MAX(ddev, fabs(xgdev[3 * (i - nlocal) + a] - atom->x[i][a]));
-    int nbad = 0, ibad = -1;
-    for (int i = nlocal; i < nall; i++) {
-      double d = 0.0;
-      for (int a = 0; a < 3; a++) d = MAX(d, fabs(xg[3 * (i - nlocal) + a] - atom->x[i][a]));
-      if (d > 1.0e-12) {
-        nbad++;
-        if (d > dmax) { dmax = d; ibad = i; }
-      }
-    }
-    utils::print(stderr, "COMMCHECK rank {} call {} step {} nlocal {} nghost {} bad {} maxdiff {:.3e} tag {} "
-                 "| dev-host owned before {:.3e} | dev-host ghosts after comm {:.3e} | dev ghosts vs legacy {:.3e} "
-                 "| x need_sync_device {} need_sync_host {}\n",
-                 comm->me, ncheck, update->ntimestep, nlocal, nall - nlocal, nbad, dmax,
-                 ibad >= 0 ? (long) atom->tag[ibad] : -1L, dev_own, dev_gh, ddev,
-                 (int) atomKK->k_x.need_sync_device(), (int) atomKK->k_x.need_sync_host());
   }
 #endif
 }
