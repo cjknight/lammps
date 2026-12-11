@@ -411,6 +411,7 @@ void MLIAPDataKokkos<DeviceType>::update_charges()
     atomKK->modified(Host, Q_MASK);
     if (force->kspace) force->kspace->qsum_qsq(1);
   }
+}
 
 /* ----------------------------------------------------------------------
    convert a pointer to the base class into one to this class, nullptr if

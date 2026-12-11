@@ -114,7 +114,7 @@ void FixBAOABTetherBase::recompute_forces_local()
   // model), exactly as the integrator adds it (Pair::compute_kspace_response())
   if (force->kspace && force->pair && force->pair->kspace_response_flag) run(force->pair, true);
 
-  if (modify->n_pre_reverse) modify->pre_reverse(0, 0);
+  if (modify->has_fixes(FixConst::PRE_REVERSE)) modify->pre_reverse(0, 0);
   if (force->newton) host_reverse_comm();
 #ifdef LMP_KOKKOS
   if (atomKK) atomKK->sync(Host, X_MASK | F_MASK);
@@ -911,17 +911,34 @@ void FixBAOABTetherBase::host_forward_comm()
   const bool on_device = atomKK && !lmp->kokkos->forward_comm_legacy && !lmp->kokkos->forward_comm_on_host;
   if (atomKK) atomKK->modified(Host, X_MASK);
   if (on_device) atomKK->sync(Device, X_MASK);
+  // TEMPORARY DEBUG (TETHER_COMMCHECK=1): device copy of the positions vs the host before and after
+  static int ncheck = 0;
+  const bool dbg = on_device && getenv("TETHER_COMMCHECK") && (ncheck < 40);
+  double dev_own = 0.0, dev_gh = 0.0;
+  std::vector<double> xgdev;
+  auto devdiff = [&](int i0, int i1, std::vector<double> *keep) {
+    Kokkos::fence();
+    auto hx = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), atomKK->k_x.view_device());
+    double dm = 0.0;
+    for (int i = i0; i < i1; i++)
+      for (int a = 0; a < 3; a++) {
+        dm = MAX(dm, fabs(hx(i, a) - atom->x[i][a]));
+        if (keep) keep->push_back(hx(i, a));
+      }
+    return dm;
+  };
+  if (dbg) dev_own = devdiff(0, atom->nlocal, nullptr);
 #endif
   comm->forward_comm();
 #ifdef LMP_KOKKOS
+  if (dbg) dev_gh = devdiff(atom->nlocal, atom->nlocal + atom->nghost, &xgdev);
   if (on_device) {
     atomKK->modified(Device, X_MASK);
     atomKK->sync(Host, X_MASK);
   }
   // TEMPORARY DEBUG (TETHER_COMMCHECK=1): redo the communication on the legacy host path and report how far
   // the ghost positions from the device path were off
-  static int ncheck = 0;
-  if (on_device && getenv("TETHER_COMMCHECK") && (ncheck < 40)) {
+  if (dbg) {
     ncheck++;
     int nlocal = atom->nlocal, nall = nlocal + atom->nghost;
     std::vector<double> xg(3 * (nall - nlocal));
@@ -934,7 +951,9 @@ void FixBAOABTetherBase::host_forward_comm()
     comm->forward_comm();
     commKK->forward_comm_legacy = save;
     atomKK->sync(Host, X_MASK);
-    double dmax = 0.0;
+    double dmax = 0.0, ddev = 0.0;
+    for (int i = nlocal; i < nall; i++)
+      for (int a = 0; a < 3; a++) ddev = MAX(ddev, fabs(xgdev[3 * (i - nlocal) + a] - atom->x[i][a]));
     int nbad = 0, ibad = -1;
     for (int i = nlocal; i < nall; i++) {
       double d = 0.0;
@@ -944,9 +963,12 @@ void FixBAOABTetherBase::host_forward_comm()
         if (d > dmax) { dmax = d; ibad = i; }
       }
     }
-    utils::print(stderr, "COMMCHECK rank {} call {} step {} nlocal {} nghost {} bad {} maxdiff {:.3e} tag {}\n",
-                   comm->me, ncheck, update->ntimestep, nlocal, nall - nlocal, nbad, dmax,
-                   ibad >= 0 ? (long) atom->tag[ibad] : -1L);
+    utils::print(stderr, "COMMCHECK rank {} call {} step {} nlocal {} nghost {} bad {} maxdiff {:.3e} tag {} "
+                 "| dev-host owned before {:.3e} | dev-host ghosts after comm {:.3e} | dev ghosts vs legacy {:.3e} "
+                 "| x need_sync_device {} need_sync_host {}\n",
+                 comm->me, ncheck, update->ntimestep, nlocal, nall - nlocal, nbad, dmax,
+                 ibad >= 0 ? (long) atom->tag[ibad] : -1L, dev_own, dev_gh, ddev,
+                 (int) atomKK->k_x.need_sync_device(), (int) atomKK->k_x.need_sync_host());
   }
 #endif
 }

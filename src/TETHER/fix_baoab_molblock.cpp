@@ -230,8 +230,8 @@ FixBAOABMolblock::FixBAOABMolblock(LAMMPS *lmp, int narg, char **arg) :
   }
 
   FixBAOABMolblock::grow_arrays(atom->nmax);
-  atom->add_callback(Atom::GROW);
-  atom->add_callback(Atom::BORDER);
+  atom->add_callback(this, Atom::GROW);
+  atom->add_callback(this, Atom::BORDER);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -239,8 +239,8 @@ FixBAOABMolblock::FixBAOABMolblock(LAMMPS *lmp, int narg, char **arg) :
 FixBAOABMolblock::~FixBAOABMolblock()
 {
   if (copymode) return;
-  atom->delete_callback(id, Atom::GROW);
-  atom->delete_callback(id, Atom::BORDER);
+  atom->delete_callback(this, Atom::GROW);
+  atom->delete_callback(this, Atom::BORDER);
   memory->destroy(mb_state);
   memory->destroy(mb_anc);
   memory->destroy(mb_term);

@@ -625,7 +625,7 @@ FixBAOABTether::FixBAOABTether(LAMMPS *lmp, int narg, char **arg) :
   // re-refreshes on the first post-restart step rather than resuming
   // mid-cycle (stage-1/2 limitation).
   FixBAOABTether::grow_arrays(atom->nmax);
-  atom->add_callback(Atom::GROW);
+  atom->add_callback(this, Atom::GROW);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -634,7 +634,7 @@ FixBAOABTether::~FixBAOABTether()
 {
   if (copymode) return;
 
-  atom->delete_callback(id, Atom::GROW);
+  atom->delete_callback(this, Atom::GROW);
 
   memory->destroy(x0);
   memory->destroy(c);
