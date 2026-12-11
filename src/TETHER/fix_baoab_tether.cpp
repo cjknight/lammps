@@ -4057,11 +4057,12 @@ double FixBAOABTether::compute_vector(int n)
 
 /* ----------------------------------------------------------------------
    global values of the output vector: the counters (0-11) are summed over all
-   ranks, the dt-limiter maxima (12, 15) are maxed, with the atom type (13) of
-   the rank holding the largest unresolved frequency; the 99th percentile (14)
-   is global under eligibility per_mode (update_dt()) and rank 0's otherwise.
-   The teacher timings (16, 17) are wall-clock values, taken from rank 0. The
-   kick-guard count (18) is summed.
+   ranks, except the collective ones (4, 11), which are counted once; the
+   dt-limiter maxima (12, 15) are maxed, with the atom type (13) of the rank
+   holding the largest unresolved frequency; the 99th percentile (14) is global
+   under eligibility per_mode (update_dt()) and rank 0's otherwise. The teacher
+   timings (16, 17) are wall-clock values, taken from rank 0. The kick-guard
+   count (18) is summed.
 ------------------------------------------------------------------------- */
 
 void FixBAOABTether::reduce_vector()
@@ -4071,7 +4072,9 @@ void FixBAOABTether::reduce_vector()
                     (double) n_kinetic_guard, (double) n_ghost_miss, 0.0,
                     0.0, 0.0, (double) n_teacher_calls};
   MPI_Allreduce(cnt, cvec, 12, MPI_DOUBLE, MPI_SUM, world);
-  // the teacher is one collective call per outer step: every rank counts each call
+  // the teacher call and the whole-system force recompute are collective: every rank counts each
+  // call, so the sum would be nprocs times too large
+  cvec[4] = (double) n_recompute_calls;
   cvec[11] = (double) n_teacher_calls;
 
   struct {
