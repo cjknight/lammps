@@ -89,8 +89,15 @@ Without *read*, the harmonic model is built at the start of the first
 run from the current configuration: :math:`\mathbf{x}_\text{ref}` and
 :math:`\mathbf{f}_\text{ref}` are the current positions and forces, and
 :math:`\mathbf{K}` is obtained by central finite differences of the forces
-(6 force evaluations per atom, displacement *eps*, default 0.001
-Angstrom).  It is usually best to minimize the energy first.  Blocks of
+(displacement *eps*, default 0.001 Angstrom).  Atoms far enough apart
+are displaced together: each group holds atoms more than *cut* plus the
+range of the force response apart (twice the pair cutoff for the
+student, twice the ghost-atom cutoff for the teacher), so 6 force
+evaluations per group give the columns of all its atoms, and in large
+cells the number of groups no longer grows with the number of atoms.
+One atom of each type is then displaced alone as a check; if its
+columns differ, a warning is printed and the model is rebuilt one atom
+at a time.  It is usually best to minimize the energy first.  Blocks of
 :math:`\mathbf{K}` coupling atoms farther apart than *cut* at
 :math:`\mathbf{x}_\text{ref}` are dropped, :math:`\mathbf{K}` is made
 symmetric, and the blocks are adjusted (the off-diagonal ones by a small
