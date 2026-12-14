@@ -409,8 +409,8 @@ void FixBAOABHRespa::setup_model()
 }
 
 // K of the teacher (p = nullptr: whole-system recomputes of every force contribution) or of the
-// pair style p, at the reference x_ref, by central differences (6N evaluations; step eps if given,
-// else 0.001 Angstrom as in the Python prototype). For p, its force at x_ref is returned in fr
+// pair style p, at the reference x_ref, by central differences (6 evaluations per group of atoms
+// displaced together, see below; step eps if given, else 0.001 Angstrom as in the Python prototype). For p, its force at x_ref is returned in fr
 // (by atom ID); for the teacher fr must already hold it. The configuration is moved to x_ref for
 // the build (by minimum image, so at most a thermal displacement) and restored afterwards.
 void FixBAOABHRespa::build_model_fd(Pair *p, std::vector<double> &fr, std::vector<tagint> &rows,
@@ -477,36 +477,191 @@ void FixBAOABHRespa::build_model_fd(Pair *p, std::vector<double> &fr, std::vecto
 
   double e = (eps > 0.0) ? eps : 1.0e-3 * force->angstrom;
   double cut2 = cut * cut;
-  std::vector<double> fplus, fminus, loc;    // loc: (row ID, column ID, b, -dF_row/dx_col,b)
+  auto dist2 = [&](tagint i, tagint j) {
+    double d[3];
+    for (int a = 0; a < 3; a++) d[a] = xref[3 * i + a] - xref[3 * j + a];
+    domain->minimum_image(FLERR, d);
+    return d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+  };
+
+  // Atoms are displaced together in groups whose members are farther apart than cut plus the
+  // range of the force response, so every force difference within cut of a displaced atom comes
+  // from that atom alone: 6 evaluations per group instead of per atom, O(N) work in large cells.
+  // Response range: twice the cutoff of the student pair style (a pair or many-body term couples
+  // atoms within its cutoff of one atom); for the teacher twice the ghost cutoff (bounds any force
+  // computed from ghost atoms, message-passing models included). One atom of each type is checked
+  // alone afterwards; on a mismatch the model is rebuilt one atom at a time.
+  double sep = cut + 2.0 * (p ? p->cutforce : comm->get_comm_cutoff());
+
+  // periodic bins of the reference positions in fractional coordinates (any box shape), at least
+  // s/reach wide across, so atoms closer than s are at most reach bins apart along each axis
+  struct Bins {
+    int nb[3], reach;
+    std::vector<int> bin;
+    std::vector<std::vector<tagint>> list;
+  };
+  auto make_bins = [&](double s, int reach, Bins &B) {
+    const double *hi = domain->h_inv;
+    double len[3] = {sqrt(hi[0] * hi[0] + hi[5] * hi[5] + hi[4] * hi[4]),
+                     sqrt(hi[1] * hi[1] + hi[3] * hi[3]), hi[2]};
+    B.reach = reach;
+    for (int d = 0; d < 3; d++)
+      B.nb[d] = domain->periodicity[d] ? MAX(1, (int) floor(reach / (s * len[d]))) : 1;
+    B.bin.assign(N + 1, 0);
+    B.list.assign((size_t) B.nb[0] * B.nb[1] * B.nb[2], std::vector<tagint>());
+    for (bigint t = 1; t <= N; t++) {
+      double d0 = xref[3 * t] - domain->boxlo[0], d1 = xref[3 * t + 1] - domain->boxlo[1],
+             d2 = xref[3 * t + 2] - domain->boxlo[2];
+      double lam[3] = {hi[0] * d0 + hi[5] * d1 + hi[4] * d2, hi[1] * d1 + hi[3] * d2, hi[2] * d2};
+      int c[3];
+      for (int d = 0; d < 3; d++)
+        c[d] = MIN(MAX((int) floor((lam[d] - floor(lam[d])) * B.nb[d]), 0), B.nb[d] - 1);
+      int k = (c[2] * B.nb[1] + c[1]) * B.nb[0] + c[0];
+      B.bin[t] = k;
+      B.list[k].push_back((tagint) t);
+    }
+  };
+  auto near_bins = [](const Bins &B, int k, std::vector<int> &out) {
+    int c[3] = {k % B.nb[0], (k / B.nb[0]) % B.nb[1], k / (B.nb[0] * B.nb[1])};
+    std::vector<int> ax[3];
+    for (int d = 0; d < 3; d++) {
+      if (2 * B.reach + 1 >= B.nb[d])
+        for (int q = 0; q < B.nb[d]; q++) ax[d].push_back(q);
+      else
+        for (int o = -B.reach; o <= B.reach; o++)
+          ax[d].push_back(((c[d] + o) % B.nb[d] + B.nb[d]) % B.nb[d]);
+    }
+    out.clear();
+    for (int z : ax[2])
+      for (int y : ax[1])
+        for (int x : ax[0]) out.push_back((z * B.nb[1] + y) * B.nb[0] + x);
+  };
+
+  // greedy grouping in ID order (the same on every processor: xref is replicated)
+  std::vector<std::vector<tagint>> groups;
+  {
+    Bins B;
+    make_bins(sep, 2, B);
+    std::vector<int> color(N + 1, -1), nbins;
+    std::vector<bigint> stamp;
+    for (bigint t = 1; t <= N; t++) {
+      near_bins(B, B.bin[t], nbins);
+      for (int k : nbins)
+        for (tagint u : B.list[k]) {
+          if (u >= t) break;    // lists are in ID order: only atoms already grouped
+          if (dist2((tagint) t, u) < sep * sep) stamp[color[u]] = t;
+        }
+      int c = 0;
+      while (c < (int) groups.size() && stamp[c] == t) c++;
+      if (c == (int) groups.size()) {
+        groups.emplace_back();
+        stamp.push_back(0);
+      }
+      color[t] = c;
+      groups[c].push_back((tagint) t);
+    }
+  }
+
+  // atoms within cut of each owned atom
+  std::vector<std::vector<tagint>> nearj(nlocal);
+  {
+    Bins B;
+    make_bins(cut, 1, B);
+    std::vector<int> nbins;
+    for (int j = 0; j < nlocal; j++) {
+      near_bins(B, B.bin[tag[j]], nbins);
+      for (int k : nbins)
+        for (tagint t : B.list[k])
+          if (dist2(tag[j], t) <= cut2) nearj[j].push_back(t);
+    }
+  }
+
+  // displace each group along x, y, z by +-e; entries (row ID, column ID, b, -dF_row/dx_col,b)
+  std::vector<double> fplus, fminus, loc;
   double t0 = platform::walltime();
+  auto sweep = [&](const std::vector<std::vector<tagint>> &G, std::vector<double> &out, bool log) {
+    std::vector<int> gid(N + 1, -1);
+    for (size_t g = 0; g < G.size(); g++)
+      for (tagint t : G[g]) gid[t] = (int) g;
+    std::vector<std::vector<std::pair<int, tagint>>> pairs(G.size());
+    for (int j = 0; j < nlocal; j++)
+      for (tagint t : nearj[j])
+        if (gid[t] >= 0) pairs[gid[t]].emplace_back(j, t);
+    for (size_t g = 0; g < G.size(); g++) {
+      for (int b = 0; b < 3; b++) {
+        std::vector<std::pair<int, double>> own;
+        for (tagint t : G[g]) {
+          int it = atom->map(t);
+          if ((it >= 0) && (it < nlocal)) own.emplace_back(it, x[it][b]);
+        }
+        for (int s = 0; s < 2; s++) {
+          for (auto &o : own) x[o.first][b] = o.second + (s == 0 ? e : -e);
+          host_forward_comm();
+          evaluate(s == 0 ? fplus : fminus);
+        }
+        for (auto &o : own) x[o.first][b] = o.second;
+        for (auto &pr : pairs[g]) {
+          int j = pr.first;
+          out.push_back((double) tag[j]);
+          out.push_back((double) pr.second);
+          out.push_back((double) b);
+          for (int a = 0; a < 3; a++)
+            out.push_back(-(fplus[3 * j + a] - fminus[3 * j + a]) / (2.0 * e));
+        }
+      }
+      if (log && (comm->me == 0) && (((g + 1) % MAX(1, G.size() / 10)) == 0))
+        utils::logmesg(lmp, "  baoab/hrespa: {}/{} groups, {:.1f} s\n", g + 1, G.size(),
+                       platform::walltime() - t0);
+    }
+  };
   if (comm->me == 0)
     utils::logmesg(lmp, "  baoab/hrespa: building the {} harmonic model by finite differences ({} "
-                   "force evaluations, step {})\n", who, 6 * N, e);
-  for (bigint t = 1; t <= N; t++) {
-    int it = atom->map((tagint) t);
-    bool own = (it >= 0) && (it < nlocal);
-    for (int b = 0; b < 3; b++) {
-      double x0 = own ? x[it][b] : 0.0;
-      for (int s = 0; s < 2; s++) {
-        if (own) x[it][b] = x0 + (s == 0 ? e : -e);
-        host_forward_comm();
-        evaluate(s == 0 ? fplus : fminus);
+                   "force evaluations: {} atoms in {} groups displaced together, step {})\n",
+                   who, 6 * groups.size(), N, groups.size(), e);
+  sweep(groups, loc, true);
+
+  if ((bigint) groups.size() < N) {
+    // check: the first atom of each type, alone
+    std::vector<int> tl(N + 1, 0), ty(N + 1, 0);
+    for (int i = 0; i < nlocal; i++) tl[tag[i]] = atom->type[i];
+    MPI_Allreduce(tl.data(), ty.data(), N + 1, MPI_INT, MPI_MAX, world);
+    std::vector<std::vector<tagint>> chk;
+    std::vector<int> seen(atom->ntypes + 1, 0);
+    for (bigint t = 1; t <= N; t++)
+      if (!seen[ty[t]]) {
+        seen[ty[t]] = 1;
+        chk.push_back({(tagint) t});
       }
-      if (own) x[it][b] = x0;
-      for (int j = 0; j < nlocal; j++) {
-        tagint tj = tag[j];
-        double d[3];
-        for (int a = 0; a < 3; a++) d[a] = xref[3 * tj + a] - xref[3 * t + a];
-        domain->minimum_image(FLERR, d);
-        if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > cut2) continue;
-        loc.push_back((double) tj);
-        loc.push_back((double) t);
-        loc.push_back((double) b);
-        for (int a = 0; a < 3; a++) loc.push_back(-(fplus[3 * j + a] - fminus[3 * j + a]) / (2.0 * e));
+    std::vector<double> ref;
+    sweep(chk, ref, false);
+    std::map<std::array<tagint, 3>, size_t> at;
+    for (size_t k = 0; k < loc.size(); k += 6)
+      for (auto &c : chk)
+        if ((tagint) loc[k + 1] == c[0])
+          at[{(tagint) loc[k], (tagint) loc[k + 1], (tagint) loc[k + 2]}] = k;
+    double dl[2] = {0.0, 0.0}, dg[2];
+    for (size_t k = 0; k < ref.size(); k += 6) {
+      auto it = at.find({(tagint) ref[k], (tagint) ref[k + 1], (tagint) ref[k + 2]});
+      for (int a = 0; a < 3; a++) {
+        dl[1] = MAX(dl[1], fabs(ref[k + 3 + a]));
+        double v = (it == at.end()) ? 0.0 : loc[it->second + 3 + a];
+        dl[0] = MAX(dl[0], fabs(ref[k + 3 + a] - v));
       }
     }
-    if ((comm->me == 0) && ((t % MAX(1, N / 10)) == 0))
-      utils::logmesg(lmp, "  baoab/hrespa: {}/{} atoms, {:.1f} s\n", t, N, platform::walltime() - t0);
+    MPI_Allreduce(dl, dg, 2, MPI_DOUBLE, MPI_MAX, world);
+    if (comm->me == 0)
+      utils::logmesg(lmp, "  baoab/hrespa: check of {} atoms displaced alone: largest difference "
+                     "{:.3g} of largest block element {:.3g}\n", chk.size(), dg[0], dg[1]);
+    if (dg[0] > 1.0e-6 * dg[1]) {
+      if (comm->me == 0)
+        error->warning(FLERR, "Fix baoab/hrespa: atoms displaced together disturb each other's "
+                       "columns of the {} model (force range beyond {}): rebuilding it one atom at "
+                       "a time", who, sep - cut);
+      std::vector<std::vector<tagint>> single;
+      for (bigint t = 1; t <= N; t++) single.push_back({(tagint) t});
+      loc.clear();
+      sweep(single, loc, true);
+    }
   }
   if (moved)
     for (int i = 0; i < nlocal; i++)
