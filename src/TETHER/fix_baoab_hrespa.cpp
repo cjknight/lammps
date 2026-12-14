@@ -45,8 +45,9 @@ FixBAOABHRespa::FixBAOABHRespa(LAMMPS *lmp, int narg, char **arg) :
     FixBAOABTetherBase(lmp, narg, arg, "Fix baoab/hrespa"), inner_user(0), nin(1),
     inner_kind(-1), middle(0), cut(0.0), wmax(0.0), eps(0.0), file_in(nullptr), file_out(nullptr),
     ready(false), natoms_ref(0), fin_step(-1), moll(0), fin_x_step(-1), moll_active(false), moll_ec(0.0),
-    student(nullptr), n_student_calls(0), n_student_calls_run0(0)
+    student(nullptr), n_student_calls(0), n_student_calls_run0(0), nb_build(-1), nb_dmax(0.0), nb_pair(0.0), nb_e(0.0), nb_emax(0.0)
 {
+  student_suffix = lmp->suffix_enable;
   int iarg = 7;
   while (iarg < narg) {
     if (strcmp(arg[iarg], "inner") == 0) {
@@ -102,6 +103,12 @@ FixBAOABHRespa::FixBAOABHRespa(LAMMPS *lmp, int narg, char **arg) :
     }
   }
   if (igroup != 0) error->all(FLERR, 1, "Fix baoab/hrespa must be applied to group all");
+  // the student's neighbor list must stay valid through the substeps: the fix asks for a rebuild
+  // when the next step could carry an atom past half the skin (see initial_integrate())
+  if (!student_name.empty()) {
+    force_reneighbor = 1;
+    next_reneighbor = -1;
+  }
   if (student_name.empty() != student_coeff.empty())
     error->all(FLERR, "Fix baoab/hrespa: student_style and student_coeff must be given together");
   if (inner_kind < 0) inner_kind = student_name.empty() ? HARMONIC : GRAFT;
@@ -147,7 +154,8 @@ void FixBAOABHRespa::init()
   // the student is constructed once, but (like force->pair) re-initialized for every run, which
   // registers its own neighbor list request
   if (!student_name.empty()) {
-    if (!student) student = create_aux_pair(student_name, student_settings, student_coeff, "student");
+    if (!student)
+      student = create_aux_pair(student_name, student_settings, student_coeff, "student", student_suffix);
     if (student->kokkosable && lmp->kokkos)
       error->all(FLERR, Error::NOLASTLINE, "Fix baoab/hrespa: the student pair style must run on "
                  "the host (use a non-KOKKOS style, or suffix off around the fix command)");
@@ -167,7 +175,22 @@ void FixBAOABHRespa::setup(int /*vflag*/)
   rem2.assign(atom->ntypes + 1, 0.0);
   mid2.assign(atom->ntypes + 1, 0.0);
   remn.assign(atom->ntypes + 1, 0);
+  nb_dmax = nb_pair = nb_e = nb_emax = 0.0;
+  nb_xs.clear();
+  nb_save();
   setup_model();
+}
+
+// positions of the owned atoms at the latest neighbor list build (called while they are unchanged:
+// at setup and at the start of a step, before the substeps move them)
+void FixBAOABHRespa::nb_save()
+{
+  double **x = atom->x;
+  int nlocal = atom->nlocal;
+  nb_x.resize(3 * (size_t) nlocal);
+  for (int i = 0; i < nlocal; i++)
+    for (int a = 0; a < 3; a++) nb_x[3 * i + a] = x[i][a];
+  nb_build = neighbor->lastcall;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -177,6 +200,35 @@ void FixBAOABHRespa::post_run()
   if (student && (comm->me == 0))
     utils::logmesg(lmp, "  baoab/hrespa: {} student force evaluations in this run\n",
                    n_student_calls - n_student_calls_run0);
+  // the student is evaluated within the timestep with the neighbor list of its start: a pair of atoms
+  // can be missed only if together they moved more than the skin since the list was built. Upper
+  // bound over the run: the largest two-atom sum on one processor, or the largest single distances
+  // of two processors added
+  if (student) {
+    int np = comm->nprocs;
+    double mine[2] = {nb_pair, nb_dmax};
+    std::vector<double> all(2 * (size_t) np);
+    MPI_Allgather(mine, 2, MPI_DOUBLE, all.data(), 2, MPI_DOUBLE, world);
+    double bound = 0.0, d1 = 0.0, d2 = 0.0;
+    for (int p = 0; p < np; p++) {
+      bound = MAX(bound, all[2 * p]);
+      double d = all[2 * p + 1];
+      if (d > d1) {
+        d2 = d1;
+        d1 = d;
+      } else if (d > d2) {
+        d2 = d;
+      }
+    }
+    if (np > 1) bound = MAX(bound, d1 + d2);
+    if ((bound > neighbor->skin) && (comm->me == 0))
+      error->warning(FLERR, "Fix baoab/hrespa: two atoms may together have moved up to {:.4g} from "
+                     "their positions at the last neighbor list build, more than the neighbor skin "
+                     "({:.4g}), before a student force evaluation: the student may have missed a "
+                     "neighbor. Atoms moved up to {:.4g} within one timestep; use a skin (neighbor "
+                     "command) of at least {:.4g}", bound, neighbor->skin, nb_emax,
+                     MAX(2.5 * nb_emax, 1.25 * neighbor->skin));
+  }
 
   // rms of the outer remainder (force - fast force; it is applied as the outer kicks) and of
   // the middle force, per force component, by atom type, over the steps of this run
@@ -746,6 +798,36 @@ void FixBAOABHRespa::harmonic_eval(const HModel &m, const std::vector<double> &f
 // student force on the owned atoms at the current positions (ghosts must be current)
 void FixBAOABHRespa::student_force()
 {
+  // the atoms have not moved since a build that happened after the last save (builds are followed
+  // by the force call and final_integrate, and atoms move again only in the next initial_integrate)
+  int nlocal = atom->nlocal;
+  if ((neighbor->lastcall != nb_build) || (nb_x.size() != 3 * (size_t) nlocal)) {
+    nb_save();
+  } else {
+    double **x = atom->x;
+    double a1 = 0.0, a2 = 0.0;    // the two largest squared distances
+    for (int i = 0; i < nlocal; i++) {
+      double dx = x[i][0] - nb_x[3 * i], dy = x[i][1] - nb_x[3 * i + 1], dz = x[i][2] - nb_x[3 * i + 2];
+      double d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 > a1) {
+        a2 = a1;
+        a1 = d2;
+      } else if (d2 > a2) {
+        a2 = d2;
+      }
+    }
+    nb_dmax = MAX(nb_dmax, sqrt(a1));
+    nb_pair = MAX(nb_pair, sqrt(a1) + sqrt(a2));
+  }
+  if (nb_xs.size() == 3 * (size_t) nlocal) {
+    double **x = atom->x;
+    double e2 = 0.0;
+    for (int i = 0; i < nlocal; i++) {
+      double dx = x[i][0] - nb_xs[3 * i], dy = x[i][1] - nb_xs[3 * i + 1], dz = x[i][2] - nb_xs[3 * i + 2];
+      e2 = MAX(e2, dx * dx + dy * dy + dz * dz);
+    }
+    nb_e = MAX(nb_e, sqrt(e2));
+  }
   aux_pair_force(student, fs);
   n_student_calls++;
 }
@@ -781,6 +863,13 @@ void FixBAOABHRespa::middle_force()
 void FixBAOABHRespa::initial_integrate(int /*vflag*/)
 {
   compute_target();
+  if (student) {
+    if (neighbor->lastcall != nb_build) nb_save();
+    nb_xs.resize(3 * (size_t) atom->nlocal);
+    for (int i = 0; i < atom->nlocal; i++)
+      for (int a = 0; a < 3; a++) nb_xs[3 * i + a] = atom->x[i][a];
+    nb_e = 0.0;
+  }
   double **x = atom->x;
   double **v = atom->v;
   double **f = atom->f;
@@ -856,6 +945,25 @@ void FixBAOABHRespa::initial_integrate(int /*vflag*/)
     }
   }
   fin_step = -2;    // fin (and fmid) are at the positions at the end of the substeps
+
+  // the neighbor lists are checked right after this (at the end-of-step positions) and then used by
+  // the student during the next step's substeps, while the atoms move up to about one step's
+  // motion further: rebuild now if that could carry an atom past half the skin (the check of the
+  // neighbor command alone allows half the skin at the step's start). The next step's motion is taken
+  // as 1.5 times the largest of any step so far, so a step that moves somewhat further than the
+  // earlier ones does not overshoot
+  if (student) {
+    double loc[2] = {0.0, nb_e}, glob[2];
+    if ((nb_x.size() == 3 * (size_t) nlocal) && (neighbor->lastcall == nb_build))
+      for (int i = 0; i < nlocal; i++) {
+        double dx = x[i][0] - nb_x[3 * i], dy = x[i][1] - nb_x[3 * i + 1], dz = x[i][2] - nb_x[3 * i + 2];
+        loc[0] = MAX(loc[0], dx * dx + dy * dy + dz * dz);
+      }
+    loc[0] = sqrt(loc[0]);
+    MPI_Allreduce(loc, glob, 2, MPI_DOUBLE, MPI_MAX, world);
+    nb_emax = MAX(nb_emax, glob[1]);
+    if (glob[0] + 1.5 * nb_emax > 0.5 * neighbor->skin) next_reneighbor = update->ntimestep;
+  }
 }
 
 void FixBAOABHRespa::final_integrate()

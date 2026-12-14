@@ -71,7 +71,12 @@ FixBAOABMolblock::FixBAOABMolblock(LAMMPS *lmp, int narg, char **arg) :
   heff_samples = 0;
   gamma_soft = 0.0;
   gamma_soft_was_set = 0;
-  anh_c3 = anh_c4 = 0.0;
+  anh_c3 = anh_c4 = anh_c0 = 0.0;
+  anh_cset = false;
+  ip_pair = nullptr;
+  ip_intra = 0;
+  ip_suffix = lmp->suffix_enable;
+  ip_project = 0;
   mb_anh = 0;
   mb_anchor_every = 0;
   mb_student = 0;
@@ -130,6 +135,17 @@ FixBAOABMolblock::FixBAOABMolblock(LAMMPS *lmp, int narg, char **arg) :
       else if (strcmp(arg[iarg + 1], "every") == 0) mb_anchor_every = 1;
       else if (strcmp(arg[iarg + 1], "local") == 0) mb_anchor_every = 2;
       else error->all(FLERR, iarg + 1, "Fix baoab/molblock anchor must be once, every or local");
+      iarg += 2;
+    } else if (strcmp(arg[iarg], "inner_pair_style") == 0) {
+      std::vector<std::string> w;
+      iarg = parse_counted_args(narg, arg, iarg, w);
+      ip_name = w[0];
+      ip_settings.assign(w.begin() + 1, w.end());
+    } else if (strcmp(arg[iarg], "inner_pair_coeff") == 0) {
+      iarg = parse_counted_args(narg, arg, iarg, ip_coeff);
+    } else if (strcmp(arg[iarg], "inner_pair_project") == 0) {
+      if (iarg + 2 > narg) utils::missing_cmd_args(FLERR, "fix baoab/molblock inner_pair_project", error);
+      ip_project = utils::logical(FLERR, arg[iarg + 1], false, lmp) ? 1 : 0;
       iarg += 2;
     } else if (strcmp(arg[iarg], "mollify") == 0) {
       if (iarg + 2 > narg) utils::missing_cmd_args(FLERR, "fix baoab/molblock mollify", error);
@@ -195,6 +211,10 @@ FixBAOABMolblock::FixBAOABMolblock(LAMMPS *lmp, int narg, char **arg) :
     }
   }
   if (theta <= 0.0) error->all(FLERR, "Fix baoab/molblock theta must be given and > 0");
+  if (ip_name.empty() != ip_coeff.empty())
+    error->all(FLERR, "Fix baoab/molblock: inner_pair_style and inner_pair_coeff must be given together");
+  if (!ip_name.empty() && !mb_moll)
+    error->all(FLERR, "Fix baoab/molblock inner_pair_style requires mollify yes");
   if (refresh_every <= 0) error->all(FLERR, "Fix baoab/molblock refresh must be given and > 0");
   // bonds and angles: those of the data file if it has any, else detected from the probes
   const bool has_bonds = (atom->molecular == Atom::MOLECULAR) && (atom->nbonds > 0);
@@ -217,7 +237,7 @@ FixBAOABMolblock::FixBAOABMolblock(LAMMPS *lmp, int narg, char **arg) :
     MPI_Allreduce(&nicmax, &mb_nicmax, 1, MPI_INT, MPI_MAX, world);
     mb_nicmax = MAX(1, MIN(mb_nicmax, MBN));
     if (mb_detect) mb_nicmax = MBN;
-    mb_ss = 1 + 8 + 2 * MBA + 15 * mb_nicmax + 6 * mb_nicmax * mb_nicmax;
+    mb_ss = 1 + 10 + 2 * MBA + 18 * mb_nicmax + 6 * mb_nicmax * mb_nicmax;
     mb_bpa = mb_detect ? MBDB : MAX(1, atom->bond_per_atom);
     mb_apa = mb_detect ? MBDA : (atom->num_angle ? MAX(1, atom->angle_per_atom) : 0);
     const int MBMAX = MOLPART;
@@ -246,6 +266,7 @@ FixBAOABMolblock::~FixBAOABMolblock()
   memory->destroy(mb_term);
   memory->destroy(mb_topo);
   memory->destroy(mb_ke);
+  delete ip_pair;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -305,6 +326,32 @@ void FixBAOABMolblock::init()
       utils::logmesg(lmp, "MOLBLOCK: pair style {} cannot give the force on a single atom; force "
                      "constants are measured by recomputing all forces (6 force evaluations per "
                      "atom at each measurement)\n", force->pair_style);
+  }
+  if (!ip_name.empty()) {
+    if (!ip_pair) ip_pair = create_aux_pair(ip_name, ip_settings, ip_coeff, "inner", ip_suffix);
+    if (ip_pair->kokkosable && lmp->kokkos)
+      error->all(FLERR, Error::NOLASTLINE, "Fix baoab/molblock: the inner pair style must run on "
+                 "the host (use a non-KOKKOS style, or suffix off around the fix command)");
+    ip_pair->init();
+    // pairs within a molecule belong to the molecule's own model: when the special bonds keep them
+    // in the neighbor list at full weight (as a machine-learned potential needs), the inner pair force
+    // of each atom's first and second bonded neighbors is taken out again (Pair::single())
+    const bool topo = atom->molecular && (atom->nbonds > 0);
+    if (!topo)
+      error->all(FLERR, Error::NOLASTLINE, "Fix baoab/molblock inner_pair_style needs bonds in the "
+                 "data file (the pairs within a molecule are found from them)");
+    bool all1 = true, all0 = true;
+    for (int k = 1; k <= 3; k++) {
+      if (force->special_coul[k] != 1.0 || force->special_lj[k] != 1.0) all1 = false;
+      if (force->special_coul[k] != 0.0 || force->special_lj[k] != 0.0) all0 = false;
+    }
+    if (!all1 && !all0)
+      error->all(FLERR, Error::NOLASTLINE, "Fix baoab/molblock inner_pair_style needs special_bonds "
+                 "lj/coul all 0.0 or all 1.0");
+    ip_intra = all1 ? 1 : 0;
+    if (ip_intra && !ip_pair->single_enable)
+      error->all(FLERR, Error::NOLASTLINE, "Fix baoab/molblock: inner pair style {} cannot compute single "
+                 "pairs, which is needed to leave out the pairs within a molecule", ip_name);
   }
   init_probe_kernels();
   mb_ngroup = group->count(igroup);
@@ -425,6 +472,13 @@ int FixBAOABMolblock::pack_forward_comm(int n, int *list, double *buf, int /*pbc
     }
     return m;
   }
+  if (mb_commflag == 6) {
+    for (int i = 0; i < n; i++) {
+      int j = list[i];
+      for (int k = 0; k < 3; k++) buf[m++] = ip_fall[(size_t) j * 3 + k];
+    }
+    return m;
+  }
   if (mb_commflag == 5) {
     for (int i = 0; i < n; i++) {
       int j = list[i];
@@ -469,6 +523,11 @@ void FixBAOABMolblock::unpack_forward_comm(int n, int first, double *buf)
   if (mb_commflag == 4) {
     for (int i = first; i < last; i++)
       for (int k = 0; k < 3; k++) mb_dx[(size_t) i * 3 + k] = buf[m++];
+    return;
+  }
+  if (mb_commflag == 6) {
+    for (int i = first; i < last; i++)
+      for (int k = 0; k < 3; k++) ip_fall[(size_t) i * 3 + k] = buf[m++];
     return;
   }
   if (mb_commflag == 3) {
@@ -616,6 +675,8 @@ int FixBAOABMolblock::mb_pack(const MBMol &M, double *buf) const
   buf[m++] = M.nd;
   buf[m++] = M.hprev ? 1.0 : 0.0;
   buf[m++] = M.has_mom ? 1.0 : 0.0;
+  buf[m++] = M.hd ? 1.0 : 0.0;
+  buf[m++] = M.hca ? 1.0 : 0.0;
   for (int a = 0; a < MBA; a++) buf[m++] = (a < M.n) ? ubuf(M.tag[a]).d : 0.0;
   for (int a = 0; a < MBA; a++) buf[m++] = (a < M.n) ? M.m[a] : 0.0;
   for (int q = 0; q < L; q++) {
@@ -625,6 +686,9 @@ int FixBAOABMolblock::mb_pack(const MBMol &M, double *buf) const
     buf[m++] = in ? M.sig0[q] : 0.0;
     buf[m++] = in ? M.sprev[q] : 0.0;
     buf[m++] = in ? M.pprev[q] : 0.0;
+    buf[m++] = in ? M.dsp[q] : 0.0;
+    buf[m++] = in ? M.dpp[q] : 0.0;
+    buf[m++] = in ? M.ca[q] : 0.0;
     buf[m++] = (q < M.nm) ? M.w[q] : 0.0;
     buf[m++] = in ? M.kl[q] : 0.0;
     buf[m++] = in ? M.bl[q] : 0.0;
@@ -648,6 +712,8 @@ void FixBAOABMolblock::mb_unpack(MBMol &M, const double *buf) const
   M.nd = (int) buf[m++];
   M.hprev = buf[m++] != 0.0;
   M.has_mom = buf[m++] != 0.0;
+  M.hd = buf[m++] != 0.0;
+  M.hca = buf[m++] != 0.0;
   for (int a = 0; a < MBA; a++) M.tag[a] = (tagint) ubuf(buf[m++]).i;
   for (int a = 0; a < MBA; a++) M.m[a] = buf[m++];
   for (int q = 0; q < L; q++) {
@@ -656,6 +722,9 @@ void FixBAOABMolblock::mb_unpack(MBMol &M, const double *buf) const
     M.sig0[q] = buf[m++];
     M.sprev[q] = buf[m++];
     M.pprev[q] = buf[m++];
+    M.dsp[q] = buf[m++];
+    M.dpp[q] = buf[m++];
+    M.ca[q] = buf[m++];
     M.w[q] = buf[m++];
     M.kl[q] = buf[m++];
     M.bl[q] = buf[m++];
@@ -849,6 +918,23 @@ void FixBAOABMolblock::mb_moll_filter(const MBMol &M, const double (*xr)[3], dou
 }
 
 /* ----------------------------------------------------------------------
+   mollify at the setup of a run after the first (the first run starts unmollified, before the first
+   refresh): the setup force call is mollified too, so the first step's slow force is filtered and
+   the trajectory sample (a, f(a)) uses this run's atom indices (setup re-sorts and re-exchanges
+   the atoms, so the previous run's saved arrays no longer match)
+------------------------------------------------------------------------- */
+
+void FixBAOABMolblock::setup_pre_force(int vflag)
+{
+  pre_force(vflag);
+}
+
+void FixBAOABMolblock::setup(int vflag)
+{
+  if (mb_moll) post_force(vflag);
+}
+
+/* ----------------------------------------------------------------------
    mollify, before the force call: every molecule moved to a(x), its internal coordinates s replaced
    by s0 + Phi (s - s0) along mass-weighted internal displacements M^-1 B^T G^-1 ds (repeated to hit
    the target; center of mass and, to first order, orientation unchanged). The positions are kept and
@@ -867,8 +953,6 @@ void FixBAOABMolblock::pre_force(int /*vflag*/)
   if (st_map.empty()) st_setup();
   st_pool();
   mb_phi.assign(mbmols.size() * MBN * MBN, 0.0);
-  double dbg_d = 0.0, dbg_p = 0.0, dbg_r = 0.0, dbg_ds = 0.0;
-  tagint dbg_t = 0;
   for (size_t km = 0; km < mbmols.size(); km++) {
     const MBMol &M = mbmols[km];
     double *P = &mb_phi[km * MBN * MBN];
@@ -915,29 +999,10 @@ void FixBAOABMolblock::pre_force(int /*vflag*/)
           y[a][k] += t / M.m[a];
         }
     }
-    if (mb_verbose) {
-      double sgo[MBN], Bo[MBN][MBN];
-      mb_ic_eval(M, xr, sgo, Bo);
-      mb_ic_eval(M, y, sg, Bc);
-      for (int q = 0; q < nc; q++) {
-        dbg_r = MAX(dbg_r, fabs(sg[q] - c[q]));
-        dbg_ds = MAX(dbg_ds, fabs(sgo[q] - M.sig0[q]));
-        for (int r = 0; r < nc; r++) dbg_p = MAX(dbg_p, fabs(Phi[q][r]));
-      }
-      for (int a = 0; a < M.n; a++)
-        for (int k = 0; k < 3; k++)
-          if (fabs(y[a][k] - xr[a][k]) > dbg_d) {
-            dbg_d = fabs(y[a][k] - xr[a][k]);
-            dbg_t = M.tag[0];
-          }
-    }
     for (int a = 0; a < M.n; a++)
       if (loc[a] < nlocal)
         for (int k = 0; k < 3; k++) x[loc[a]][k] += y[a][k] - xr[a][k];
   }
-  if (mb_verbose && (comm->me == 0))
-    utils::logmesg(lmp, "MOLLDBG step {} max move {:.4f} (mol of atom {}) max|Phi| {:.3f} max|s-s0| {:.4f} "
-                   "max residual {:.2e}\n", update->ntimestep, dbg_d, dbg_t, dbg_p, dbg_ds, dbg_r);
   // ghost atoms take the moved positions of their owners
   host_forward_comm();
 }
@@ -951,15 +1016,25 @@ void FixBAOABMolblock::pre_force(int /*vflag*/)
 
 void FixBAOABMolblock::post_force(int /*vflag*/)
 {
-  if (!mb_moll || mb_phi.empty()) return;
+  if (!mb_moll) return;
+  // inner pair term: its force at the force-call positions (a(x), or x before the first refresh)
+  // comes off the force first, so the slow force and the trajectory samples exclude it: F is fitted
+  // to the remainder (on SPC/Fw water this F, with Taylor bond terms, reproduces the reference
+  // stretch and bend; F fitted to the full force put the stretch 30 cm-1 low, the bend 30 high)
+  if (ip_pair) {
+    ip_force(ip_f);
+    double **ff = atom->f;
+    for (int i = 0; i < atom->nlocal; i++)
+      if (atom->mask[i] & groupbit)
+        for (int k = 0; k < 3; k++) ff[i][k] -= ip_f[(size_t) i * 3 + k];
+  }
+  if (mb_phi.empty()) return;
   double **x = atom->x;
   double **f = atom->f;
   int nlocal = atom->nlocal, nall = nlocal + atom->nghost;
   mb_commflag = 1;
   comm->forward_comm(this, 6);
   mb_commflag = 0;
-  double dbg_fs = 0.0, dbg_c = 0.0;
-  tagint dbg_t = 0;
   mb_xa.resize((size_t) nall * 3);
   mb_fa.resize((size_t) nall * 3);
   for (int i = 0; i < nall; i++)
@@ -1008,19 +1083,9 @@ void FixBAOABMolblock::post_force(int /*vflag*/)
         double t = 0.0;
         for (int q = 0; q < nc; q++) t += Bc[q][3 * a + k] * corr[q];
         f[loc[a]][k] = fs[a][k] + t + ffx[a][k];
-        if (mb_verbose) {
-          dbg_fs = MAX(dbg_fs, fabs(fs[a][k]));
-          if (fabs(t) > dbg_c) {
-            dbg_c = fabs(t);
-            dbg_t = M.tag[0];
-          }
-        }
       }
     }
   }
-  if (mb_verbose && (comm->me == 0))
-    utils::logmesg(lmp, "MOLLDBG step {} max|fs| {:.3f} max|B^T corr| {:.3f} (mol of atom {})\n",
-                   update->ntimestep, dbg_fs, dbg_c, dbg_t);
   mb_phi.clear();
   mb_moll_have = true;
 }
@@ -1287,9 +1352,14 @@ void FixBAOABMolblock::mb_refresh()
       M.have_s0 = O.have_s0;
       for (int q = 0; q < M.nic; q++) M.sig0[q] = O.sig0[q];
       M.hprev = O.hprev;
+      M.hd = O.hd;
+      M.hca = O.hca;
       for (int q = 0; q < M.nic; q++) {
         M.sprev[q] = O.sprev[q];
         M.pprev[q] = O.pprev[q];
+        M.dsp[q] = O.dsp[q];
+        M.dpp[q] = O.dpp[q];
+        M.ca[q] = O.ca[q];
       }
       if (O.have_s0) {
         M.pending = true;
@@ -1300,7 +1370,7 @@ void FixBAOABMolblock::mb_refresh()
       if (M.have_s0 && mb_anh) {
         double sg[MBN], Bc[MBN][MBN];
         mb_ic_eval(M, M.xref, sg, Bc);
-        for (int q = 0; q < M.nic; q++) M.Fic[q][q] -= mb_anh_d2(M, q, sg[q] - M.sig0[q]);
+        for (int q = 0; q < M.nic; q++) M.Fic[q][q] -= mb_anh_d2(M, q, sg[q] - M.ca[q]);
         mb_gf_freqs(M, M.xref);
       }
       break;
@@ -1576,7 +1646,7 @@ void FixBAOABMolblock::mb_detect_topology()
     int nicall;
     MPI_Allreduce(&nicmax, &nicall, 1, MPI_INT, MPI_MAX, world);
     mb_nicmax = MAX(1, MIN(nicall, MBN));
-    mb_ss = 1 + 8 + 2 * MBA + 15 * mb_nicmax + 6 * mb_nicmax * mb_nicmax;
+    mb_ss = 1 + 10 + 2 * MBA + 18 * mb_nicmax + 6 * mb_nicmax * mb_nicmax;
     mb_sized = 1;
   }
   if (mb_verbose && (comm->me == 0))
@@ -2224,6 +2294,8 @@ void FixBAOABMolblock::mb_lin_reframe(MBMol &M, const double (*xr)[3]) const
     M.ic_type[q] = 2 + 2 * ax;
     M.ic_type[q + 1] = 3 + 2 * ax;
     M.hprev = false;
+    M.hd = false;
+    M.hca = false;
   }
 }
 
@@ -2506,7 +2578,7 @@ void FixBAOABMolblock::mb_fast_force(const MBMol &M, const double (*xr)[3], doub
     for (int q = 0; q < nc; q++) {
       double s = 0.0;
       for (int r = 0; r < nc; r++) s += (old ? M.Fold[q][r] : M.Fic[q][r]) * (sg[r] - M.sig0[r]);
-      g[q] = s + mb_anh_d1(M, q, sg[q] - M.sig0[q]);
+      g[q] = s + mb_anh_d1(M, q, sg[q] - M.ca[q]);
     }
   }
   for (int a = 0; a < n; a++)
@@ -2917,6 +2989,30 @@ void FixBAOABMolblock::mb_prepare()
   mb_member.assign(nlocal, 0);
   mb_wloc = 1.0;
   if ((mb_student >= 2) && st_map.empty()) st_setup();
+  // anharmonic terms: one fixed center for every bond, their mean length at the first step. A
+  // per-molecule center fails both ways: the first-step anchor s0 carries that snapshot's environment
+  // force (a lasting curvature error 6 c3 (s0 - c) per molecule), and a running mean trails the motion
+  // and acts as a friction (water cooled 300 -> 240 K at 4 fs)
+  if (mb_anh && !anh_cset) {
+    double loc_sum[2] = {0.0, 0.0}, all_sum[2];
+    for (size_t k = 0; k < mbmols.size(); k++) {
+      MBMol &M = mbmols[k];
+      int lk[MBA];
+      double xk[MBA][3], st[MBN], Bt[MBN][MBN];
+      if ((M.nic == 0) || (mb_aidx[k] >= nlocal) || !mb_locate(M, lk, xk)) continue;
+      mb_ic_eval(M, xk, st, Bt);
+      for (int q = 0; q < M.nic; q++)
+        if (M.ic_type[q] == 0) {
+          loc_sum[0] += st[q];
+          loc_sum[1] += 1.0;
+        }
+    }
+    MPI_Allreduce(loc_sum, all_sum, 2, MPI_DOUBLE, MPI_SUM, world);
+    if (all_sum[1] > 0.0) anh_c0 = all_sum[0] / all_sum[1];
+    anh_cset = true;
+    if (comm->me == 0)
+      utils::logmesg(lmp, "Fix baoab/molblock: anharmonic terms centered at bond length {:.5f}\n", anh_c0);
+  }
   for (auto &M : mbmols) {
     int loc[MBA];
     double xr[MBA][3];
@@ -2942,13 +3038,17 @@ void FixBAOABMolblock::mb_prepare()
     } else {
       mb_ic_force(M, xr, loc, sg, phi);
     }
+    if (mb_anh) {
+      for (int q = 0; q < nc; q++) M.ca[q] = anh_c0;
+      M.hca = true;
+    }
     // anchor once: s0 is set at the first step and kept. anchor every: s0 is set again at every
     // step, so the fast force carries the whole bond/angle part of the current force and the slow
     // kicks only the change of that force within one step
     if (!M.have_s0 || mb_anchor_every) {
       // anchor s0 at the center, where the fast force balances phi: d = s - s0 solves
-      // F d + U'(d) = -phi (U: anharmonic terms). Without them d = -F^-1 phi (s0 = s + F^-1 phi);
-      // with them, damped Newton from there (Jacobian F + U''(d)), and the harmonic d if it fails
+      // F d + U'(s - ca) = -phi (U: anharmonic terms about the running mean ca); d = -F^-1 phi
+      // without them (s0 = s + F^-1 phi)
       double d[MBN], d_h[MBN];
       {
         double Fm[MBN][MBN];
@@ -2960,40 +3060,13 @@ void FixBAOABMolblock::mb_prepare()
         for (int q = 0; q < nc; q++) d_h[q] = d[q];
       }
       if (mb_anh) {
-        auto resid = [&](const double *dd, double *res) {
-          double n2 = 0.0;
-          for (int q = 0; q < nc; q++) {
-            double t = phi[q] + mb_anh_d1(M, q, dd[q]);
-            for (int r = 0; r < nc; r++) t += M.Fic[q][r] * dd[r];
-            res[q] = t;
-            n2 += t * t;
-          }
-          return n2;
-        };
-        double res[MBN], n2 = resid(d, res), n2_0 = 0.0;
-        for (int q = 0; q < nc; q++) n2_0 += phi[q] * phi[q];
-        for (int it = 0; (it < 50) && (n2 > 1.0e-20 * MAX(n2_0, 1.0e-30)); it++) {
-          double J[MBN][MBN], step[MBN];
-          for (int q = 0; q < nc; q++) {
-            step[q] = -res[q];
-            for (int r = 0; r < nc; r++) J[q][r] = M.Fic[q][r];
-            J[q][q] += mb_anh_d2(M, q, d[q]);
-          }
-          if (!mb_solve(nc, J, step)) break;
-          double lam = 1.0, trial[MBN], rt[MBN], n2t = 0.0;
-          for (int k = 0; k < 30; k++, lam *= 0.5) {
-            for (int q = 0; q < nc; q++) trial[q] = d[q] + lam * step[q];
-            n2t = resid(trial, rt);
-            if (n2t < n2) break;
-          }
-          if (!(n2t < n2)) break;
-          for (int q = 0; q < nc; q++) {
-            d[q] = trial[q];
-            res[q] = rt[q];
-          }
-          n2 = n2t;
+        // the anharmonic terms are about the running mean ca, so the balance is linear in d
+        double Fm[MBN][MBN];
+        for (int q = 0; q < nc; q++) {
+          d[q] = -phi[q] - mb_anh_d1(M, q, sg[q] - M.ca[q]);
+          for (int r = 0; r < nc; r++) Fm[q][r] = M.Fic[q][r];
         }
-        if (!(n2 <= 1.0e-12 * MAX(n2_0, 1.0e-30)))
+        if (!mb_solve(nc, Fm, d))
           for (int q = 0; q < nc; q++) d[q] = d_h[q];
       }
       for (int q = 0; q < nc; q++) M.sig0[q] = (M.ic_type[q] >= 2) ? 0.0 : sg[q] - d[q];
@@ -3001,20 +3074,42 @@ void FixBAOABMolblock::mb_prepare()
     }
     // the force on the coordinates less the anharmonic terms: F is estimated for the remainder
     if (mb_anh)
-      for (int q = 0; q < nc; q++) phi[q] += mb_anh_d1(M, q, sg[q] - M.sig0[q]);
+      for (int q = 0; q < nc; q++) phi[q] += mb_anh_d1(M, q, sg[q] - M.ca[q]);
     // trajectory estimate of F: consecutive differences, dphi = -F ds (the slowly moving center
-    // the molecule vibrates about cancels from the differences but not from the values)
+    // the molecule vibrates about cancels from the differences but not from the values).
+    // mollify: second differences. The samples are at a(x), whose fast coordinates are pulled toward
+    // the fixed s0, so the force there also carries -F (s0 - c) (1 - Phi) for the molecule's slowly
+    // moving center c; the first differences of that term correlate with da and bias F soft (by
+    // more the larger the step). It drifts smoothly, so the second differences remove it
     if (M.nd == 0)
       for (int q = 0; q < nc; q++)
         for (int r = 0; r < nc; r++) M.dss[q][r] = M.dps[q][r] = 0.0;
     if (M.hprev) {
-      M.nd++;
-      for (int q = 0; q < nc; q++)
-        for (int r = 0; r < nc; r++) {
-          double dsr = sg[r] - M.sprev[r];
-          M.dss[q][r] += (sg[q] - M.sprev[q]) * dsr;
-          M.dps[q][r] += (phi[q] - M.pprev[q]) * dsr;
+      double ds[MBN], dp[MBN];
+      bool use = true;
+      for (int q = 0; q < nc; q++) {
+        ds[q] = sg[q] - M.sprev[q];
+        dp[q] = phi[q] - M.pprev[q];
+      }
+      if (mb_moll) {
+        use = M.hd;
+        for (int q = 0; q < nc; q++) {
+          double t = ds[q], u = dp[q];
+          ds[q] -= M.dsp[q];
+          dp[q] -= M.dpp[q];
+          M.dsp[q] = t;
+          M.dpp[q] = u;
         }
+        M.hd = true;
+      }
+      if (use) {
+        M.nd++;
+        for (int q = 0; q < nc; q++)
+          for (int r = 0; r < nc; r++) {
+            M.dss[q][r] += ds[q] * ds[r];
+            M.dps[q][r] += dp[q] * ds[r];
+          }
+      }
     }
     // anchor local: each bond's stiffness from the step-to-step secants, -(dphi_q + sum_r!=q F_qr ds_r)
     // / ds_q (the stiffness at the midpoint, exact for a cubic potential), fitted as k = a + b s with
@@ -3159,6 +3254,11 @@ void FixBAOABMolblock::mb_initial_integrate()
   }
   mb_scatter();
 
+  if (ip_pair) {
+    mb_inner_lockstep();
+    return;
+  }
+
   int nin = MAX(1, mb_nin);
   double h = dt / nin, hf = 0.5 * h * force->ftm2v;
   int omid = nin / 2;
@@ -3247,6 +3347,157 @@ void FixBAOABMolblock::mb_initial_integrate()
           v[i][k] += hf * mb_ft[(size_t) i * 3 + k] / mi;
           if (ostep) v[i][k] = c1s * v[i][k] + sv * mb_gauss(tag[i], k);
         }
+      }
+    }
+  }
+}
+
+/* ----------------------------------------------------------------------
+   inner model with a pair term (EXPERIMENT): fin = the molecules' fast force (each molecule's copy
+   adds to its owned atoms) plus the inner pair force, on the owned atoms at the current positions
+   (ghosts must be current)
+------------------------------------------------------------------------- */
+
+void FixBAOABMolblock::ip_force(std::vector<double> &fo)
+{
+  aux_pair_force(ip_pair, fo);
+  if (ip_intra) ip_intra_add(fo, -1.0);
+  if (ip_project && !mbmols.empty()) ip_project_force(fo);
+}
+
+// inner_pair_project yes: keep of the inner pair force only its part along each molecule's bonds and
+// angles, f_int = B^T G^-1 B M^-1 f (G = B M^-1 B^T), so it modulates the fast internal motion but
+// does not drive the whole-molecule motion (translations, librations), which stays with the outer
+// step. Atoms outside the molecules keep none of it. Before the molecules are known (setup), the
+// whole force is used.
+void FixBAOABMolblock::ip_project_force(std::vector<double> &fo)
+{
+  int nlocal = atom->nlocal, nall = nlocal + atom->nghost;
+  ip_fall.assign((size_t) nall * 3, 0.0);
+  for (size_t j = 0; j < (size_t) nlocal * 3; j++) ip_fall[j] = fo[j];
+  mb_commflag = 6;
+  comm->forward_comm(this, 3);
+  mb_commflag = 0;
+  for (size_t j = 0; j < (size_t) nlocal * 3; j++) fo[j] = 0.0;
+  for (auto &M : mbmols) {
+    int loc[MBA];
+    double xr[MBA][3], sg[MBN], phi[MBN], Bc[MBN][MBN];
+    if ((M.nic == 0) || !mb_locate(M, loc, xr)) continue;
+    mb_ic_force(M, xr, loc, sg, phi, ip_fall.data());
+    mb_ic_eval(M, xr, sg, Bc);
+    for (int a = 0; a < M.n; a++) {
+      if (loc[a] >= nlocal) continue;
+      for (int p = 0; p < 3; p++) {
+        double t = 0.0;
+        for (int q = 0; q < M.nic; q++) t += Bc[q][3 * a + p] * phi[q];
+        fo[(size_t) loc[a] * 3 + p] += t;
+      }
+    }
+  }
+}
+
+// add sign x (inner pair force of the pairs within molecules) to fo (owned atoms). The pairs are each
+// atom's first and second bonded neighbors (the special list), which covers every pair of the small
+// molecules the fix handles; the nearest image of the partner is taken
+void FixBAOABMolblock::ip_intra_add(std::vector<double> &fo, double sign)
+{
+  double **x = atom->x;
+  int nlocal = atom->nlocal;
+  int *type = atom->type;
+  int *mask = atom->mask;
+  int **nspecial = atom->nspecial;
+  tagint **special = atom->special;
+  double **cutsq = ip_pair->cutsq;
+  for (int i = 0; i < nlocal; i++) {
+    if (!(mask[i] & groupbit)) continue;
+    for (int s = 0; s < nspecial[i][1]; s++) {
+      int j = atom->map(special[i][s]);
+      if (j < 0)
+        error->one(FLERR, "Fix baoab/molblock inner_pair_style: bonded partner atom ID {} of atom "
+                   "ID {} is missing", special[i][s], atom->tag[i]);
+      j = domain->closest_image(i, j);
+      double d[3] = {x[i][0] - x[j][0], x[i][1] - x[j][1], x[i][2] - x[j][2]};
+      double rsq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+      int ti = type[i], tj = type[j];
+      if (rsq >= cutsq[ti][tj]) continue;
+      double fpair = 0.0;
+      ip_pair->single(i, j, ti, tj, rsq, 1.0, 1.0, fpair);
+      for (int k = 0; k < 3; k++) fo[(size_t) i * 3 + k] += sign * d[k] * fpair;
+    }
+  }
+}
+
+void FixBAOABMolblock::ip_add_fast(std::vector<double> &fin)
+{
+  int nlocal = atom->nlocal;
+  ip_force(fin);
+  int *mask = atom->mask;
+  for (int i = 0; i < nlocal; i++)
+    if (!(mask[i] & groupbit))
+      for (int k = 0; k < 3; k++) fin[(size_t) i * 3 + k] = 0.0;
+  for (auto &M : mbmols) {
+    int loc[MBA];
+    double xr[MBA][3], ff[MBA][3];
+    if (M.nic == 0) continue;
+    mb_locate(M, loc, xr);
+    mb_fast_force(M, xr, ff);
+    for (int a = 0; a < M.n; a++)
+      if (loc[a] < nlocal)
+        for (int k = 0; k < 3; k++) fin[(size_t) loc[a] * 3 + k] += ff[a][k];
+  }
+}
+
+/* ----------------------------------------------------------------------
+   inner substeps with a pair term: every atom of the group advances together (B_slow, velocity
+   Verlet under fin, O mid-loop), the ghost positions are updated after every drift
+------------------------------------------------------------------------- */
+
+void FixBAOABMolblock::mb_inner_lockstep()
+{
+  double **x = atom->x;
+  double **v = atom->v;
+  double **f = atom->f;
+  double *mass = atom->mass;
+  double *rmass = atom->rmass;
+  int *type = atom->type;
+  int *mask = atom->mask;
+  tagint *tag = atom->tag;
+  int nlocal = atom->nlocal;
+  double dt = update->dt;
+  double kT = force->boltz * t_target / force->mvv2e;
+  double c1s = exp(-gamma_soft * dt), s1s = sqrt(kT * (-std::expm1(-2.0 * gamma_soft * dt)));
+  if (mb_anybig)
+    error->all(FLERR, Error::NOLASTLINE, "Fix baoab/molblock inner_pair_style does not support "
+               "large molecules yet");
+  int nin = MAX(1, mb_nin);
+  double h = dt / nin, hf = 0.5 * h * force->ftm2v;
+  int omid = nin / 2;
+  std::vector<double> fin;
+  for (int i = 0; i < nlocal; i++) {
+    if (!(mask[i] & groupbit)) continue;
+    double mi = rmass ? rmass[i] : mass[type[i]];
+    for (int k = 0; k < 3; k++) v[i][k] += dtf * f[i][k] / mi;
+  }
+  ip_add_fast(fin);
+  for (int s = 0; s < nin; s++) {
+    for (int i = 0; i < nlocal; i++) {
+      if (!(mask[i] & groupbit)) continue;
+      double mi = rmass ? rmass[i] : mass[type[i]];
+      for (int k = 0; k < 3; k++) {
+        v[i][k] += hf * fin[(size_t) i * 3 + k] / mi;
+        x[i][k] += h * v[i][k];
+      }
+    }
+    host_forward_comm();
+    ip_add_fast(fin);
+    bool ostep = (s == omid - 1) || (nin == 1);
+    for (int i = 0; i < nlocal; i++) {
+      if (!(mask[i] & groupbit)) continue;
+      double mi = rmass ? rmass[i] : mass[type[i]];
+      double sv = s1s / sqrt(mi);
+      for (int k = 0; k < 3; k++) {
+        v[i][k] += hf * fin[(size_t) i * 3 + k] / mi;
+        if (ostep) v[i][k] = c1s * v[i][k] + sv * mb_gauss(tag[i], k);
       }
     }
   }

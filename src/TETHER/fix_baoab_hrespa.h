@@ -97,9 +97,19 @@ class FixBAOABHRespa : public FixBAOABTetherBase {
 
   // student
   std::string student_name;
+  int student_suffix;    // accelerator suffix setting at the fix command
   std::vector<std::string> student_settings, student_coeff;
   class Pair *student;
   bigint n_student_calls, n_student_calls_run0;
+  // the student's neighbor list is built with the system's: positions at that build (nb_x) and its
+  // step; positions at the start of this step (nb_xs); the largest distance any atom has moved from
+  // nb_x at a student evaluation during this run (nb_dmax), the largest sum of the two largest such
+  // distances on this processor (nb_pair), from nb_xs during this step (nb_e) and during any step of
+  // this run (nb_emax)
+  std::vector<double> nb_x, nb_xs;
+  bigint nb_build;
+  double nb_dmax, nb_pair, nb_e, nb_emax;
+  void nb_save();
 
   void setup_model();
   void build_model_fd(class Pair *, std::vector<double> &, std::vector<tagint> &,

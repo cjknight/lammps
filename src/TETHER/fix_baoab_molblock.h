@@ -39,6 +39,8 @@ class FixBAOABMolblock : public FixBAOABTetherBase {
   void init() override;
   void initial_integrate(int) override;
   void pre_force(int) override;
+  void setup_pre_force(int) override;
+  void setup(int) override;
   void post_force(int) override;
   void final_integrate() override;
   double memory_usage() override;
@@ -61,6 +63,24 @@ class FixBAOABMolblock : public FixBAOABTetherBase {
   // anharmonic keyword: fast potential of a bond coordinate d = r - r0 gets c3 d^3 + c4 d^4 on top of
   // the harmonic F (the measured F stays the curvature at r0)
   double anh_c3, anh_c4;
+  double anh_c0;    // center of the anharmonic terms: mean bond length over all molecules, first step
+  // EXPERIMENT inner_pair_style / inner_pair_coeff: a cheap pair style (e.g. coul/dsf) added to the inner
+  // model; its forces between molecules act at every substep (all atoms advance in lockstep, ghost
+  // positions communicated per substep) and are subtracted from the force at a(x). Requires mollify
+  std::string ip_name;
+  int ip_suffix;    // accelerator suffix setting at the fix command
+  int ip_project;    // 1: the inner pair force only along the molecules' bonds and angles
+  std::vector<double> ip_fall;    // inner pair force on owned + ghost atoms (projection)
+  void ip_project_force(std::vector<double> &fo);
+  std::vector<std::string> ip_settings, ip_coeff;
+  class Pair *ip_pair;
+  std::vector<double> ip_f;    // inner pair force on the owned atoms
+  void mb_inner_lockstep();
+  void ip_add_fast(std::vector<double> &fin);
+  void ip_force(std::vector<double> &fo);
+  void ip_intra_add(std::vector<double> &fo, double sign);
+  int ip_intra;    // 1: the inner pair style counted the pairs within a molecule, take them out
+  bool anh_cset;
   int mb_anh;
   int mb_anchor_every;    // anchor: 0 once, 1 every step, 2 local (per-bond local stiffness)
   // student: the fast force is an anharmonic potential instead of the harmonic model:
@@ -125,6 +145,12 @@ class FixBAOABMolblock : public FixBAOABTetherBase {
     int nd = 0;
     bool hprev = false;
     double sprev[MBN], pprev[MBN], dss[MBN][MBN], dps[MBN][MBN];
+    // mollify: the previous step's first differences; the samples are second differences
+    bool hd = false;
+    double dsp[MBN], dpp[MBN];
+    // anharmonic terms: expanded about each bond's running mean length (true positions)
+    bool hca = false;
+    double ca[MBN] = {};
     bool has_mom = false;                 // averaged moments (finite-difference F as prior)
     double Sss[MBN][MBN], Sps[MBN][MBN];
     double kl[MBN], bl[MBN];              // anchor local: bond stiffness at the step start, its slope

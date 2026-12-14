@@ -313,36 +313,10 @@ bool FixBAOABTetherBase::partial_force(int i, const double *xtrial, double *fout
       double disp = sqrt((xtrial[0]-xreal_now[0])*(xtrial[0]-xreal_now[0]) +
                           (xtrial[1]-xreal_now[1])*(xtrial[1]-xreal_now[1]) +
                           (xtrial[2]-xreal_now[2])*(xtrial[2]-xreal_now[2]));
-      // TEMPORARY forensic check (user's hypothesis): is any neighbor BOTH
-      // currently clamp-eligible AND within force cutoff of xtrial? If so,
-      // local correctly clamps it (c[j]) while full_system_force() always
-      // uses its real x[j] (documented scope limitation, not a bug) -- the
-      // two are EXPECTED to disagree there, not a sign of a local defect.
-      int n_eligible_in_range = 0;
-      double min_eligible_r = -1.0;
-      if (!live_neighbor_positions) {
-        double **cutsq = force->pair->cutsq;
-        int *type = atom->type;
-        int itype = type[i];
-        for (int jj = 0; jj < jnum; jj++) {
-          int j = jlist[jj] & NEIGHMASK;
-          if (!clamp_neighbor(j)) continue;
-          double delx = xtrial[0]-x[j][0], dely = xtrial[1]-x[j][1], delz = xtrial[2]-x[j][2];
-          double rsq = delx*delx+dely*dely+delz*delz;
-          if (rsq < cutsq[itype][type[j]]) {
-            n_eligible_in_range++;
-            double r = sqrt(rsq);
-            if (min_eligible_r < 0.0 || r < min_eligible_r) min_eligible_r = r;
-          }
-        }
-      }
-
       utils::logmesg(lmp, "PFORCE_DEBUG step={} tag={} live={} jnum={} disp={:.6g} "
-                     "n_elig_in_range={} min_elig_r={:.6g} "
                      "fout_local=({:.6g},{:.6g},{:.6g}) fout_full=({:.6g},{:.6g},{:.6g}) "
                      "|delta|={:.6g} |full|={:.6g} rel={:.6g}\n",
                      update->ntimestep, pforce_debug_tag, live_neighbor_positions, jnum, disp,
-                     n_eligible_in_range, min_eligible_r,
                      fout_tot[0], fout_tot[1], fout_tot[2], fout_full[0], fout_full[1], fout_full[2],
                      dmag, fmag, fmag > 0.0 ? dmag / fmag : 0.0);
 
@@ -848,11 +822,12 @@ int FixBAOABTetherBase::parse_counted_args(int narg, char **arg, int iarg,
 
 Pair *FixBAOABTetherBase::create_aux_pair(const std::string &name,
                                           const std::vector<std::string> &settings,
-                                          const std::vector<std::string> &coeff, const char *role)
+                                          const std::vector<std::string> &coeff, const char *role,
+                                          int suffix)
 {
-  // the pair style takes the active suffix like any pair_style command
+  // the pair style takes the suffix like any pair_style command would at the fix command
   int sflag;
-  Pair *p = force->new_pair(name, lmp->suffix_enable, sflag);
+  Pair *p = force->new_pair(name, (suffix < 0) ? lmp->suffix_enable : suffix, sflag);
   if (!p) error->all(FLERR, "{}: unknown {} pair style {}", style_name, role, name);
 
   std::vector<char *> settings_argv;

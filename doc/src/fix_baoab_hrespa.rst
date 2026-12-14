@@ -133,9 +133,14 @@ substeps, the student's anharmonic part
 number of substeps per middle step), and the teacher's remainder on the
 timestep.  At the end of each run the fix prints the rms remainder that
 the outer kicks apply, by atom type.  The student is evaluated within the
-timestep with the neighbor list checked at its start, as with
-:doc:`run_style respa <run_style>`: the neighbor skin must cover the
-motion of the atoms during one whole timestep.  For *student* and
+timestep with the neighbor list of its start, while the atoms move up to
+one timestep further.  The fix therefore requests a new neighbor list
+whenever an atom's distance from its position at the last build, plus 1.5
+times the largest distance any atom has moved within one timestep so far,
+exceeds half the neighbor skin.  If two atoms may together have moved
+more than the skin since the last build before a student evaluation (for
+example when the atoms move more than half the skin within one timestep),
+the fix prints a warning at the end of the run with a suggested skin.  For *student* and
 *graft* the automatic number of substeps uses the student's harmonic
 model or the teacher's, respectively.  The masses set in the input are
 kept, even if the student's :doc:`pair_coeff <pair_coeff>` sets others

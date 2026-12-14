@@ -16,7 +16,8 @@ Syntax
 * damp = damping parameter (time units)
 * seed = random number seed (positive integer)
 * the *theta* and *refresh* keywords must be given
-* keyword = *theta* or *refresh* or *heff_samples* or *gamma_soft* or *eps* or *inner* or *bonds* or *student* or *verbose*
+* keyword = *theta* or *refresh* or *heff_samples* or *gamma_soft* or *eps* or *inner* or *bonds* or *student* or *anharmonic* or *mollify* or
+  *inner_pair_style* or *inner_pair_coeff* or *inner_pair_project* or *verbose*
 
   .. parsed-literal::
 
@@ -41,6 +42,20 @@ Syntax
          r0 = Morse equilibrium distance of every bond (distance units)
          K = angle force constant (energy units)
          theta0 = equilibrium angle (degrees)
+       *anharmonic* values = c3 c4
+         c3 = cubic coefficient of every bond term (energy/distance^3 units)
+         c4 = quartic coefficient of every bond term, must be >= 0
+           (energy/distance^4 units)
+       *mollify* value = *yes* or *no*
+       *inner_pair_style* values = N style args
+         N = number of words that follow
+         style = pair style added to the fast model
+         args = arguments of that pair style
+       *inner_pair_coeff* values = N args
+         N = number of words that follow
+         args = arguments of the :doc:`pair_coeff <pair_coeff>` command for
+           that pair style
+       *inner_pair_project* value = *yes* or *no*
        *verbose* value = *yes* or *no*
 
 Examples
@@ -50,6 +65,9 @@ Examples
 
    fix 1 all baoab/molblock 300.0 300.0 1000.0 12345 theta 0.2 refresh 10 &
          heff_samples 12 gamma_soft 0.001
+   fix 1 all baoab/molblock 300.0 300.0 1000.0 12345 theta 0.2 refresh 10 &
+         heff_samples 12 mollify yes anharmonic -59.0 75.0 &
+         inner_pair_style 3 coul/dsf 0.2 9.0 inner_pair_coeff 2 * *
 
 Description
 """""""""""
@@ -206,6 +224,66 @@ target temperature only with a damping time *damp* of 2 ps or less.
 All bonds and angles of a type present during the run must be present at
 its start.
 
+.. versionadded:: TBD
+
+The *mollify* keyword, with *yes*, evaluates the forces at filtered
+("mollified") positions instead of the actual ones.  Before each force
+evaluation the bond lengths and angles *s* of every molecule are moved
+from :math:`s_0 + (s - s_0)` to :math:`s_0 + \Phi (s - s_0)`, where
+:math:`\Phi` scales each vibration of the fast model of frequency
+:math:`\omega` by :math:`\sin(\omega \Delta t) / (\omega \Delta t)`;
+the center of mass and orientation of the molecule are unchanged.  After
+the force evaluation the positions are restored, and the slow force is
+transformed back with the transpose of the same filter.  This removes the
+resonance of the slow kicks with the fast vibrations that otherwise limits
+the timestep, while the slow force stays, to a good approximation, the
+gradient of a modified potential.  The force constants of the filter and of the fast model are
+averaged over all bonds (and angles) of the same pair (and triple) of atom
+types, so that the filtered frequencies and those of the fast model agree.
+With *heff_samples* > 0, the force constants are estimated from second
+differences of consecutive steps of the filtered trajectory.  For water
+described by the MACE-MP-0b3 potential, *mollify yes* conserved the total
+energy at a 3 fs timestep with the thermostat off, where the plain fast
+model heats; it heated slowly at 4 and 5 fs.
+
+The *anharmonic* keyword adds the terms :math:`c_3 (r - r_c)^3 + c_4 (r -
+r_c)^4` to the fast model of every bond of the molecules of up to 5 atoms.
+The center :math:`r_c` is the mean bond length at the first step of the
+run, and is printed to the screen and the log file; the coefficients must
+be given as the Taylor coefficients of the bond potential about that
+length.  The force constants *F* are then estimated or measured for the
+remainder, that is with the force of these terms subtracted.
+
+The *inner_pair_style* and *inner_pair_coeff* keywords add a pair
+potential between all atoms of the fix group to the fast model, for
+example the Coulomb interaction between molecules, which drives part of the
+fast motion in liquid water.  They take the arguments of the
+:doc:`pair_style <pair_style>` and :doc:`pair_coeff <pair_coeff>`
+commands, each preceded by its number of words.  The pair style is a
+separate copy, independent of the pair style of the system, and is
+created with the accelerator suffix in effect at the fix command; it must
+not be a KOKKOS style.  These keywords require *mollify yes* and a data
+file with bonds.  Every atom of the fix group then takes the substeps, and
+the pair force is recomputed after each substep; the pair force at the
+filtered positions is subtracted from the slow force, and the force
+constants *F* are fitted to the remainder.  If the
+:doc:`special_bonds <special_bonds>` factors of the system are all 1 (as
+needed by machine-learned potentials), the pair force between atoms
+connected by a bond or an angle is removed from this term, since the bond
+and angle terms of the fast model describe it; the factors must then all be
+0 or all be 1, and the pair style must be able to compute the force between
+a single pair of atoms.  With *inner_pair_project yes*, the pair force on
+each molecule is reduced to its components along the molecule's bond
+lengths and angles, so that it does not move or rotate the molecule as a
+whole; the projected force is not the gradient of a potential.  For
+flexible SPC/Fw water with a damped shifted Coulomb interaction
+(:doc:`coul/dsf <pair_coul>`) in the system, the same interaction as the
+inner pair term with *anharmonic* bond terms reproduced the stretch and
+bend bands of a 0.5 fs reference at 3 and 4 fs with small energy drift.
+The method is only as good as the agreement between this pair term and the
+forces of the system: for MACE water with a fitted fixed-charge Coulomb
+term the bands were reproduced but the energy was not conserved.
+
 The *verbose* keyword prints, at every refresh, the number of
 molecules and fast coordinates (or, with *heff_samples* > 0, the number
 of molecules whose force constants were updated or kept), the fastest
@@ -291,4 +369,5 @@ Default
 """""""
 
 *heff_samples* = 0, *gamma_soft* = 1/*damp*, *eps* = :math:`10^{-4}` times
-the neighbor skin, *inner* = 0, no *student* (harmonic fast model), *verbose* = *no*.
+the neighbor skin, *inner* = 0, no *student* (harmonic fast model), no *anharmonic* terms,
+*mollify* = *no*, no inner pair term, *inner_pair_project* = *no*, *verbose* = *no*.

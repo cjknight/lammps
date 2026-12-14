@@ -138,9 +138,12 @@ class FixBAOABTetherBase : public FixBAOAB {
   // "<keyword> <n> <word1> ... <wordn>" (an explicit count, since a pair style's own arguments
   // vary in number): parse the n words at arg[iarg + 2 ...]; returns the next iarg
   int parse_counted_args(int narg, char **arg, int iarg, std::vector<std::string> &out);
-  // construct it (pair_style name + settings, then pair_coeff); role is for the log message
+  // construct it (pair_style name + settings, then pair_coeff); role is for the log message.
+  // suffix: the accelerator suffix setting to use (lmp->suffix_enable at the fix command, so
+  // that "suffix off" around the fix command takes effect); -1 = the one active now
   class Pair *create_aux_pair(const std::string &name, const std::vector<std::string> &settings,
-                              const std::vector<std::string> &coeff, const char *role);
+                              const std::vector<std::string> &coeff, const char *role,
+                              int suffix = -1);
   // its whole-system force on the owned atoms at the current positions (ghosts must be current)
   // into out (3 per owned atom); atom->f is left unchanged
   void aux_pair_force(class Pair *p, std::vector<double> &out);
