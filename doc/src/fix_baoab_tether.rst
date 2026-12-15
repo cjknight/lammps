@@ -841,8 +841,9 @@ molecules that this led to is :doc:`fix baoab/molblock <fix_baoab_molblock>`.
 Restart, fix_modify, output, run start/stop, minimize info
 """"""""""""""""""""""""""""""""""""""""""""""""""""""""""
 
-No information about this fix is written to :doc:`binary restart files
-<restart>` (see the curvature-refresh restriction below).
+This fix writes the cumulative thermostat energy and the state of the
+random-number generator of every processor to :doc:`binary restart files
+<restart>`, nothing else (see the curvature-refresh restriction below).
 
 .. versionchanged:: TBD
 

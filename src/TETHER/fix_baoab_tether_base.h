@@ -153,6 +153,18 @@ class FixBAOABTetherBase : public FixBAOAB {
   void host_reverse_comm();
 
   // pair and kspace energies and virials (thermo output of the current step)
+  // restart files: the thermostat energy (as FixBAOAB), the random-number state of every
+  // processor, and a style-specific global part (restart_payload() on writing, rank 0's copy is
+  // stored; restart_apply() on reading, called on every processor from the fix constructor's
+  // restart() call, so before init() and setup())
+ public:
+  void write_restart(FILE *) override;
+  void restart(char *) override;
+
+ protected:
+  virtual void restart_payload(std::vector<double> &) const {}
+  virtual void restart_apply(const double *, bigint) {}
+
   static constexpr int NACCUM = 2 + 6 + 1 + 6;
   void save_accumulators(double *) const;
   void restore_accumulators(const double *);

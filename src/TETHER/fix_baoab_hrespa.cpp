@@ -44,7 +44,8 @@ using namespace FixConst;
 FixBAOABHRespa::FixBAOABHRespa(LAMMPS *lmp, int narg, char **arg) :
     FixBAOABTetherBase(lmp, narg, arg, "Fix baoab/hrespa"), inner_user(0), nin(1),
     inner_kind(-1), middle(0), cut(0.0), wmax(0.0), eps(0.0), file_in(nullptr), file_out(nullptr),
-    ready(false), natoms_ref(0), fin_step(-1), moll(0), fin_x_step(-1), moll_active(false), moll_ec(0.0),
+    ready(false), natoms_ref(0), restored(false), fin_step(-1), moll(0), fin_x_step(-1),
+    moll_active(false), moll_ec(0.0),
     student(nullptr), n_student_calls(0), n_student_calls_run0(0), nb_build(-1), nb_dmax(0.0), nb_pair(0.0), nb_e(0.0), nb_emax(0.0)
 {
   student_suffix = lmp->suffix_enable;
@@ -165,11 +166,24 @@ void FixBAOABHRespa::init()
 
 /* ---------------------------------------------------------------------- */
 
-void FixBAOABHRespa::setup(int /*vflag*/)
+/* ----------------------------------------------------------------------
+   mollify at the setup of a run whose model already exists (a run after the first, or after a
+   restart): the setup force call is mollified too, so the first step's outer kick uses the filtered
+   slow force as in a continuous run (as fix baoab/molblock). The first run builds or reads the model
+   in setup(), after the setup force call, and starts unmollified.
+------------------------------------------------------------------------- */
+
+void FixBAOABHRespa::setup_pre_force(int vflag)
 {
   fin_step = -1;
+  if (moll && !mdblk.empty()) pre_force(vflag);
+}
+
+void FixBAOABHRespa::setup(int vflag)
+{
+  bool mollified = moll_active;
+  fin_step = -1;
   fin_x_step = -1;
-  moll_active = false;
   moll_ec = 0.0;
   n_student_calls_run0 = n_student_calls;
   rem2.assign(atom->ntypes + 1, 0.0);
@@ -179,6 +193,7 @@ void FixBAOABHRespa::setup(int /*vflag*/)
   nb_xs.clear();
   nb_save();
   setup_model();
+  if (mollified) post_force(vflag);
 }
 
 // positions of the owned atoms at the latest neighbor list build (called while they are unchanged:
@@ -258,6 +273,85 @@ double FixBAOABHRespa::memory_usage()
                           fs.size()) * sizeof(double);
   bytes += (double) hm.rowptr.size() * sizeof(bigint) + (double) hm.col.size() * sizeof(tagint);
   return bytes;
+}
+
+/* ----------------------------------------------------------------------
+   restart payload: version, inner kind, middle, N, cut, fastest frequency, x_ref and f_ref
+   (3 (N + 1) each), the student's force at x_ref and the mollify filter (length, values each), then
+   the teacher's and the student's harmonic models
+   (number of blocks B, rowptr (N + 2), B column IDs, 9 B values; B = -1 for an empty model).
+   IDs and counts are stored as doubles (exact below 2^53).
+------------------------------------------------------------------------- */
+
+void FixBAOABHRespa::restart_payload(std::vector<double> &p) const
+{
+  // nothing built yet: a restarted run builds or reads the model as usual; the model is replicated,
+  // only rank 0's copy is written
+  if (!ready || (comm->me != 0)) return;
+  p = {1.0, (double) inner_kind, (double) middle, (double) natoms_ref, cut, wmax};
+  p.insert(p.end(), xref.begin(), xref.end());
+  p.insert(p.end(), fref.begin(), fref.end());
+  for (const auto *v : {&fsref, &mdblk}) {
+    p.push_back((double) v->size());
+    p.insert(p.end(), v->begin(), v->end());
+  }
+  for (const HModel *m : {&hm, &hs}) {
+    if (m->rowptr.empty()) {
+      p.push_back(-1.0);
+      continue;
+    }
+    p.push_back((double) m->col.size());
+    for (auto r : m->rowptr) p.push_back((double) r);
+    for (auto c : m->col) p.push_back((double) c);
+    p.insert(p.end(), m->K.begin(), m->K.end());
+  }
+}
+
+void FixBAOABHRespa::restart_apply(const double *p, bigint n)
+{
+  if (n == 0) return;
+  if ((n < 6) || (p[0] != 1.0))
+    error->all(FLERR, "Fix baoab/hrespa: the restart file holds a model in an unknown layout");
+  if (((int) p[1] != inner_kind) || ((int) p[2] != middle))
+    error->all(FLERR, "Fix baoab/hrespa: the restart file's model was made for a different inner "
+               "force (inner/student/middle settings); use the same fix settings as the first run");
+  bigint N = (bigint) p[3];
+  if (N != atom->natoms)
+    error->all(FLERR, "Fix baoab/hrespa: the restart file's model has {} atoms, the system {}", N,
+               atom->natoms);
+  if ((cut > 0.0) && (cut != p[4]) && (comm->me == 0))
+    error->warning(FLERR, "Fix baoab/hrespa: cut {} differs from the restart file's model ({}); the "
+                   "model is used as it was built", cut, p[4]);
+  cut = p[4];
+  wmax = p[5];
+  bigint k = 6;
+  size_t nx = 3 * (size_t) (N + 1);
+  xref.assign(p + k, p + k + nx);
+  k += nx;
+  fref.assign(p + k, p + k + nx);
+  k += nx;
+  for (auto *v : {&fsref, &mdblk}) {
+    auto nv = (size_t) p[k++];
+    v->assign(p + k, p + k + nv);
+    k += nv;
+  }
+  for (HModel *m : {&hm, &hs}) {
+    *m = HModel();
+    auto nb = (bigint) p[k++];
+    if (nb < 0) continue;
+    m->rowptr.resize(N + 2);
+    for (bigint i = 0; i < N + 2; i++) m->rowptr[i] = (bigint) p[k++];
+    m->col.resize(nb);
+    for (bigint b = 0; b < nb; b++) m->col[b] = (tagint) p[k++];
+    m->K.assign(p + k, p + k + 9 * nb);
+    k += 9 * nb;
+  }
+  if (k != n) error->all(FLERR, "Fix baoab/hrespa: inconsistent model data in the restart file");
+  if (moll && (mdblk.size() != 9 * (size_t) (N + 1)))
+    error->all(FLERR, "Fix baoab/hrespa: mollify yes, but the restart file's run did not use mollify");
+  natoms_ref = N;
+  ready = true;
+  restored = true;
 }
 
 /* ----------------------------------------------------------------------
@@ -388,6 +482,18 @@ void FixBAOABHRespa::setup_model()
                      inner_kind == HARMONIC ? "harmonic" : (inner_kind == STUDENT ? "student" : "graft"),
                      N, hm.K.size() / 9, (double) hm.K.size() / 9.0 / N, cut, wmax,
                      platform::walltime() - t0);
+  }
+
+  if (restored) {
+    // wmax and the mollify filter come from the restart file too (with graft both are the teacher's,
+    // whose K is no longer kept separately)
+    restored = false;
+    if (comm->me == 0)
+      utils::logmesg(lmp, "  baoab/hrespa: inner force {}, model of {} atoms from the restart file{}, "
+                     "{} 3x3 blocks, cut {}, fastest frequency {:.4g} rad/time unit\n",
+                     inner_kind == HARMONIC ? "harmonic" : (inner_kind == STUDENT ? "student" : "graft"),
+                     natoms_ref, (file_in || file_out) ? " (the read/write model files are not used)" : "",
+                     (inner_kind == STUDENT ? hs.K.size() : hm.K.size()) / 9, cut, wmax);
   }
 
   // inner substeps: omega_max * h <= 0.1 (velocity Verlet's frequency error ~(omega h)^2/24 ~ 4e-4)

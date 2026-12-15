@@ -193,9 +193,17 @@ evaluation.
 Restart, fix_modify, output, run start/stop, minimize info
 """"""""""""""""""""""""""""""""""""""""""""""""""""""""""
 
-No information about this fix is written to :doc:`binary restart files
-<restart>`; the harmonic model can be saved with *write* and read back
-with *read*.  None of the :doc:`fix_modify <fix_modify>` options apply.
+This fix writes the cumulative thermostat energy, the state of the
+random-number generator of every processor, and its harmonic model (the
+reference positions and forces, the force constants, and with a student the
+student's model) to :doc:`binary restart files <restart>`.  A run restarted
+with the same fix ID, style and settings continues as the same run split
+by two :doc:`run <run>` commands: the model is neither built again nor
+read from a *read* file (and no *write* file is written).  On a different
+number of processors the thermostat noise continues with new random
+numbers (with a warning).  The harmonic model can also be saved with
+*write* and read back with *read*.  None of the :doc:`fix_modify
+<fix_modify>` options apply.
 This fix computes a global scalar, the cumulative energy change from the
 thermostat (as :doc:`fix baoab <fix_baoab>`), and a global vector of
 length 1, :math:`V_{in}(\mathbf{x}) - V_{in}(\mathbf{A}(\mathbf{x}))` with

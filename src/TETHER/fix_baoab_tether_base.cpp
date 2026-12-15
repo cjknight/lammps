@@ -28,8 +28,10 @@
 #include "neigh_list.h"
 #include "neighbor.h"
 #include "pair.h"
+#include "random_mars.h"
 #include "update.h"
 
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -140,6 +142,73 @@ void FixBAOABTetherBase::restore_charges(const std::vector<double> &qs)
   int n = MIN((int) qs.size(), atom->nlocal + atom->nghost);
   memcpy(atom->q, qs.data(), n * sizeof(double));
   if (force->kspace) force->kspace->qsum_qsq();
+}
+
+/* ---------------------------------------------------------------------- */
+
+/* ----------------------------------------------------------------------
+   restart record (doubles): RESTART_MARK, layout version, thermostat energy, number of processors P,
+   generator state size S, P x S generator states, payload length L, L payload values.
+   Records of older versions hold only the energy (one double, never equal to RESTART_MARK).
+------------------------------------------------------------------------- */
+
+static constexpr double RESTART_MARK = -7.3e301;
+
+void FixBAOABTetherBase::write_restart(FILE *fp)
+{
+  double energy_all;
+  MPI_Allreduce(&energy, &energy_all, 1, MPI_DOUBLE, MPI_SUM, world);
+  const int S = RanMars::STATE_SIZE;
+  std::vector<double> mine(S), all;
+  random->get_state(mine.data());
+  if (comm->me == 0) all.resize((size_t) S * comm->nprocs);
+  MPI_Gather(mine.data(), S, MPI_DOUBLE, all.data(), S, MPI_DOUBLE, 0, world);
+  std::vector<double> pay;
+  restart_payload(pay);
+  if (comm->me == 0) {
+    std::vector<double> rec = {RESTART_MARK, 1.0, energy_all, (double) comm->nprocs, (double) S};
+    rec.insert(rec.end(), all.begin(), all.end());
+    rec.push_back((double) pay.size());
+    rec.insert(rec.end(), pay.begin(), pay.end());
+    if (rec.size() > (size_t) INT_MAX / sizeof(double))
+      error->one(FLERR, "{}: restart data of {} values is too large for a restart file", style_name,
+                 rec.size());
+    int size = (int) (rec.size() * sizeof(double));
+    fwrite(&size, sizeof(int), 1, fp);
+    fwrite(rec.data(), sizeof(double), rec.size(), fp);
+  }
+}
+
+void FixBAOABTetherBase::restart(char *buf)
+{
+  auto *d = (double *) buf;
+  if (d[0] != RESTART_MARK) {
+    // older record: the energy only
+    energy = (comm->me == 0) ? d[0] : 0.0;
+    if (comm->me == 0)
+      error->warning(FLERR, "{}: the restart file was written by an older version; the thermostat "
+                     "noise restarts from the seed and no other state of the fix is restored",
+                     style_name);
+    return;
+  }
+  energy = (comm->me == 0) ? d[2] : 0.0;
+  int nold = (int) d[3], S = (int) d[4];
+  const double *st = d + 5;
+  if ((nold == comm->nprocs) && (S == RanMars::STATE_SIZE) &&
+      (RanMars::state_size(st + (size_t) comm->me * S) == S)) {
+    random->set_state(const_cast<double *>(st + (size_t) comm->me * S));
+  } else {
+    // a different processor count: new streams, different from those of the first run
+    bigint mix = (bigint) seed + 7919 * (bigint) (update->ntimestep % 100003) + comm->me;
+    delete random;
+    random = new RanMars(lmp, (int) (mix % 899999999) + 1);
+    if (comm->me == 0)
+      error->warning(FLERR, "{}: the restart file was written on {} processors, this run uses {}: "
+                     "the thermostat noise continues with new random numbers", style_name, nold,
+                     comm->nprocs);
+  }
+  const double *p = st + (size_t) nold * S;
+  restart_apply(p + 1, (bigint) p[0]);
 }
 
 /* ---------------------------------------------------------------------- */

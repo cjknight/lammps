@@ -54,6 +54,7 @@ class FixBAOABHRespa : public FixBAOABTetherBase {
 
   void init() override;
   void post_run() override;
+  void setup_pre_force(int) override;
   void setup(int) override;
   void initial_integrate(int) override;
   void final_integrate() override;
@@ -110,6 +111,12 @@ class FixBAOABHRespa : public FixBAOABTetherBase {
   bigint nb_build;
   double nb_dmax, nb_pair, nb_e, nb_emax;
   void nb_save();
+
+  // restart files carry the model (reference, forces, K; the student's harmonic model with middle),
+  // so a restarted run neither rebuilds it at the current configuration nor needs the model file
+  void restart_payload(std::vector<double> &) const override;
+  void restart_apply(const double *, bigint) override;
+  bool restored;                             // the model came from a restart file, not yet set up
 
   void setup_model();
   void build_model_fd(class Pair *, std::vector<double> &, std::vector<tagint> &,
