@@ -841,9 +841,19 @@ molecules that this led to is :doc:`fix baoab/molblock <fix_baoab_molblock>`.
 Restart, fix_modify, output, run start/stop, minimize info
 """"""""""""""""""""""""""""""""""""""""""""""""""""""""""
 
-This fix writes the cumulative thermostat energy and the state of the
-random-number generator of every processor to :doc:`binary restart files
-<restart>`, nothing else (see the curvature-refresh restriction below).
+This fix writes the cumulative thermostat energy, the state of the
+random-number generator of every processor, the per-atom curvature blocks
+and tether state, and the adaptive-timestep state (current timestep and
+level, calibrated *ke_rel* and *gamma_quench*, refresh and guard counters)
+to :doc:`binary restart files <restart>`.  A run restarted with the same fix
+ID, style and settings continues as the same run split by two :doc:`run
+<run>` commands.  Every run (also the first after a restart) starts with a
+curvature refresh, so a split run is close to, but not the same as, one
+long run.  On a different number of processors the thermostat noise
+continues with new random numbers and the counters are summed (with a
+warning).  A value given explicitly in the input (*ke_rel* without
+warm-up, a fixed *gamma_quench*, *dt_max*, *dt_min*) takes precedence over
+the restart file.
 
 .. versionchanged:: TBD
 
@@ -985,10 +995,6 @@ target. This is expected and is a direct consequence of this fix's
 halo-local, per-group design: it makes the selected timestep more
 conservative (safe, but potentially smaller than optimal), never less
 conservative.
-
-Curvature-block refresh does not yet have restart support: after reading a
-restart file, this fix re-acquires curvature blocks for the whole group on
-the first subsequent timestep rather than resuming mid-refresh-interval.
 
 Group membership is static for this fix: an atom's stiff/soft mode
 classification is only ever recomputed at a refresh for atoms already in

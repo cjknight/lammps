@@ -59,6 +59,15 @@ class FixBAOABTether : public FixBAOABTetherBase {
   void grow_arrays(int) override;
   void copy_arrays(int, int, int) override;
   int pack_exchange(int, double *) override;
+  int pack_restart(int, double *) override;
+  // one saved global value (see restart_fields())
+  struct RField {
+    void *p;
+    int type;    // 0 double, 1 int, 2 bigint
+  };
+  void unpack_restart(int, int) override;
+  int size_restart(int) override;
+  int maxsize_restart() override;
   int unpack_exchange(int, double *) override;
   int pack_forward_comm(int, int *, double *, int, int *) override;
   void unpack_forward_comm(int, int, double *) override;
@@ -609,6 +618,15 @@ class FixBAOABTether : public FixBAOABTetherBase {
   }
   // per_mode: modes above c_acc/(0.85*dt) (natural units) are masked; 0 = not set yet
   double om_mask_thr;
+
+  // restart files: the per-atom arrays (as pack_exchange) and the global state the fix changes while
+  // it runs (restart_fields(): additive counters and accumulators, and other values), saved for
+  // every processor; dt_max/dt_min as given (negative = default), the timestep to restore in setup()
+  void restart_payload(std::vector<double> &) const override;
+  void restart_apply(const double *, bigint) override;
+  void restart_fields(std::vector<RField> &add, std::vector<RField> &other);
+  double dt_max_user, dt_min_user, dt_restored;
+  int nmax_old;
   void compute_om_split();
   void compute_heavy_block();
 

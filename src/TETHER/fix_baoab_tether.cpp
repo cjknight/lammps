@@ -158,6 +158,9 @@ FixBAOABTether::FixBAOABTether(LAMMPS *lmp, int narg, char **arg) :
   om_split = 0.0;
   om_split_set = 0;
   dt_lvl = -1;
+  dt_max_user = dt_min_user = -1.0;
+  dt_restored = -1.0;
+  nmax_old = 0;
   heavy_groupbit = 0;
   heavy_sample = 8;
   heavy_block_tr3 = 0.0;
@@ -549,6 +552,8 @@ FixBAOABTether::FixBAOABTether(LAMMPS *lmp, int narg, char **arg) :
     // dt_max defaults to the fix-creation-time timestep (the ceiling the
     // ladder never exceeds); dt_min defaults to a small fraction of it --
     // both mirror the Python reference's own dt_max=dt_big/dt_min=0.02*dt_big.
+    dt_max_user = dt_max;
+    dt_min_user = dt_min;
     if (dt_max < 0.0) dt_max = update->dt;
     if (dt_min < 0.0) dt_min = 0.02 * dt_max;
     if (c_acc <= 0.0) error->all(FLERR, "Fix baoab/tether c_acc must be > 0");
@@ -596,9 +601,9 @@ FixBAOABTether::FixBAOABTether(LAMMPS *lmp, int narg, char **arg) :
   // migration (invisible on 1 rank, where exchange() is never exercised).
   // Static (not maxexchange_dynamic), sized from the fixed worst case: x0(3)
   // + c(3) + evecs(9) + om(3) + Hacc(9) + n_hess_samples(1) + nJ-count(1) +
-  // JMAX*(tag(1)+block(9)) + demote_count/last_demote/demote_cool/
-  // quench_exempt(4) + last_ke(1).
-  maxexchange = 3 + 3 + 9 + 3 + 9 + 1 + 1 + JMAX * (1 + 9) + 4 + 1 + 1;
+  // JMAX*(tag(1)+block(9)) + demote_count/bonded/last_demote/demote_cool/
+  // quench_exempt(5) + last_ke(1) + f_delta(3).
+  maxexchange = 3 + 3 + 9 + 3 + 9 + 1 + 1 + JMAX * (1 + 9) + 5 + 1 + 3;
 
 
   // diagnostic vector (plan Sec 6.1 event forensics / honest cost report):
@@ -621,11 +626,11 @@ FixBAOABTether::FixBAOABTether(LAMMPS *lmp, int narg, char **arg) :
 
   // per-atom persistent state (curvature-block eigenvectors/frequencies,
   // frozen/mollified center, sparse response blocks) -- exchanged/reordered
-  // like any other atom-based array, but not restart-aware yet: a restart
-  // re-refreshes on the first post-restart step rather than resuming
-  // mid-cycle (stage-1/2 limitation).
+  // like any other atom-based array and written to restart files
   FixBAOABTether::grow_arrays(atom->nmax);
   atom->add_callback(this, Atom::GROW);
+  restart_peratom = 1;
+  atom->add_callback(this, Atom::RESTART);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -635,6 +640,7 @@ FixBAOABTether::~FixBAOABTether()
   if (copymode) return;
 
   atom->delete_callback(this, Atom::GROW);
+  atom->delete_callback(this, Atom::RESTART);
 
   memory->destroy(x0);
   memory->destroy(c);
@@ -847,6 +853,10 @@ void FixBAOABTether::initial_integrate(int /*vflag*/)
     int global_refresh = local_refresh;
     if (comm->nprocs > 1) MPI_Allreduce(&local_refresh, &global_refresh, 1, MPI_INT, MPI_MAX, world);
     if (global_refresh) {
+      // ghost copies of om/bonded/c must be current: the refresh reads the neighbors' om (with
+      // mollify no nothing else communicates them, and after the ghosts are rebuilt at the start of
+      // a run their rows hold values of other atoms)
+      comm->forward_comm(this);
       refresh_blocks();
       last_refresh_step = update->ntimestep;
       need_refresh = 0;
@@ -4104,6 +4114,18 @@ void FixBAOABTether::reduce_vector()
 
 void FixBAOABTether::setup(int /*vflag*/)
 {
+  // after a restart: continue on the adaptive ladder's rung of the first run (an input that sets
+  // the timestep again would otherwise change it)
+  if (dt_restored > 0.0) {
+    if (adapt && (update->dt != dt_restored)) {
+      if (comm->me == 0)
+        error->warning(FLERR, "Fix baoab/tether: timestep {} reset to {}, the adaptive timestep of "
+                       "the run that wrote the restart file", update->dt, dt_restored);
+      apply_new_dt(dt_restored);
+    }
+    dt_restored = -1.0;
+  }
+  comm->forward_comm(this);    // ghost copies of the per-atom state, rebuilt by this run's setup
   t_run_start = platform::walltime();
   t_teacher_total_run0 = t_teacher_total;
   t_teacher_pair_run0 = t_teacher_pair;
@@ -4173,12 +4195,12 @@ void FixBAOABTether::grow_arrays(int nmax)
   memory->grow(last_ke, nmax, "baoab/tether:last_ke");
   memory->grow(f_delta, nmax, 3, "baoab/tether:f_delta");
 
-  // zero-init on every grow (not just the newly-added tail): correctness-
-  // critical since mode_is_stiff() reads demote_cool unconditionally for
-  // every group atom. This resets any in-flight cooldown/backoff state for
-  // existing atoms on the rare event of a mid-run atom-count growth (no fix
-  // in this project's workloads inserts/removes atoms, so in practice this
-  // only ever fires once, at construction, when it's a pure no-op).
+  // zero-init the newly added rows [nmax_old, nmax): correctness-critical
+  // since mode_is_stiff() reads demote_cool unconditionally for every group
+  // atom. Rows of existing atoms keep their state (memory->grow() copies
+  // them): the arrays grow during a run whenever more atoms than ever before
+  // sit on this processor, and zeroing every row then wiped the averaged
+  // curvatures and demotion state of all atoms (before 2026-12-15).
   //
   // nJ must be zeroed here too: it is otherwise only ever written inside
   // refresh_blocks() (once a block has actually been computed for that
@@ -4188,7 +4210,9 @@ void FixBAOABTether::grow_arrays(int nmax)
   // copy_arrays() from inside Verlet::setup(), before refresh_blocks() has
   // run for any atom. A garbage nJ[i] there is a real (and previously
   // undetected) out-of-bounds read/write, not a hypothetical one.
-  for (int i = 0; i < nmax; i++) {
+  for (int i = nmax_old; i < nmax; i++) {
+    for (int k = 0; k < 3; k++) x0[i][k] = c[i][k] = om[i][k] = 0.0;
+    for (int k = 0; k < 9; k++) evecs[i][k] = 0.0;
     demote_count[i] = 0;
     bonded[i] = 0;
     last_demote[i] = 0;
@@ -4200,6 +4224,7 @@ void FixBAOABTether::grow_arrays(int nmax)
     for (int a = 0; a < 9; a++) Hacc[i][a] = 0.0;
     n_hess_samples[i] = 0;
   }
+  nmax_old = MAX(nmax_old, nmax);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -4282,6 +4307,140 @@ int FixBAOABTether::unpack_exchange(int nlocal, double *buf)
   last_ke[nlocal] = buf[m++];
   for (int k = 0; k < 3; k++) f_delta[nlocal][k] = buf[m++];
   return m;
+}
+
+/* ----------------------------------------------------------------------
+   per-atom restart data: a leading count, then the pack_exchange() layout
+------------------------------------------------------------------------- */
+
+int FixBAOABTether::pack_restart(int i, double *buf)
+{
+  int m = pack_exchange(i, buf + 1);
+  buf[0] = m + 1;
+  return m + 1;
+}
+
+void FixBAOABTether::unpack_restart(int nlocal, int nth)
+{
+  double **extra = atom->extra;
+  int m = 0;
+  for (int i = 0; i < nth; i++) m += static_cast<int>(extra[nlocal][m]);
+  unpack_exchange(nlocal, &extra[nlocal][m + 1]);
+}
+
+int FixBAOABTether::size_restart(int nlocal)
+{
+  return 1 + 3 + 3 + 9 + 3 + 9 + 1 + 1 + 10 * nJ[nlocal] + 5 + 1 + 3;
+}
+
+int FixBAOABTether::maxsize_restart()
+{
+  int nmax = 0;
+  for (int i = 0; i < atom->nlocal; i++) nmax = MAX(nmax, nJ[i]);
+  return 1 + 3 + 3 + 9 + 3 + 9 + 1 + 1 + 10 * nmax + 5 + 1 + 3;
+}
+
+/* ----------------------------------------------------------------------
+   global state the fix changes while it runs. "add": per-processor counts and accumulators that
+   enter output and decisions as sums over processors; "other": values equal on all processors or
+   kept per processor. Settings from the fix command are not saved, except those the fix sets
+   itself (om_split, the heavy-block reference, ke_rel from its warm-up, gamma_quench auto/calib,
+   default dt_max/dt_min): restart_apply() keeps a value the user gives again.
+------------------------------------------------------------------------- */
+
+void FixBAOABTether::restart_fields(std::vector<RField> &add, std::vector<RField> &other)
+{
+  add.clear();
+  other.clear();
+  for (double &h : ke_rel_hist) add.push_back({&h, 0});
+  for (double *d : {&ke_rel_count_u, &ke_rel_sum_exceed, &ke_rel_n_total, &gamma_quench_calib_sum_ke,
+                    &gamma_quench_calib_sum_dof, &t_teacher_total, &t_teacher_pair})
+    add.push_back({d, 0});
+  for (bigint *b : {&n_guard_newton, &n_guard_flip, &n_guard_energy, &n_demoted, &n_kinetic_guard,
+                    &n_ghost_miss, &n_partial_force_calls, &n_teacher_calls, &n_teacher_dt_varied,
+                    &n_teacher_kick_guard, &n_recompute_calls})
+    add.push_back({b, 2});
+  for (double *d : {&dt_max, &dt_min, &om_split, &heavy_block_tr3, &om_mask_thr, &ke_rel, &ke_rel_u,
+                    &ke_rel_last_logged, &gamma_quench, &gamma_quench_last_logged, &teacher_open_dt,
+                    &teacher_open_half, &teacher_cycle_time, &diag_om_unres, &diag_om_unres_p99,
+                    &diag_om_analytic})
+    other.push_back({d, 0});
+  for (int *k : {&dt_lvl, &om_split_set, &heavy_block_set, &ke_rel_warmup_steps,
+                 &gamma_quench_calib_direction, &gamma_quench_calib_streak, &gamma_quench_calib_committed, &settle_streak,
+                 &need_reneighbor, &teacher_dt_varied, &diag_unres_type})
+    other.push_back({k, 1});
+  for (bigint *b : {&last_gamma_calib_check, &last_refresh_step, &last_promote_check, &dt_floor_until,
+                    &outer_cycle_start})
+    other.push_back({b, 2});
+}
+
+static double rf_get(const FixBAOABTether::RField &f)
+{
+  if (f.type == 0) return *(double *) f.p;
+  if (f.type == 1) return (double) *(int *) f.p;
+  return (double) *(bigint *) f.p;
+}
+
+static void rf_set(const FixBAOABTether::RField &f, double v)
+{
+  if (f.type == 0) *(double *) f.p = v;
+  else if (f.type == 1) *(int *) f.p = (int) v;
+  else *(bigint *) f.p = (bigint) v;
+}
+
+// payload: version, timestep, number of processors P, sizes A and O, then P blocks of A + O values
+void FixBAOABTether::restart_payload(std::vector<double> &p) const
+{
+  std::vector<RField> add, other;
+  const_cast<FixBAOABTether *>(this)->restart_fields(add, other);
+  std::vector<double> mine;
+  for (auto &f : add) mine.push_back(rf_get(f));
+  for (auto &f : other) mine.push_back(rf_get(f));
+  int n = (int) mine.size();
+  std::vector<double> all;
+  if (comm->me == 0) all.resize((size_t) n * comm->nprocs);
+  MPI_Gather(mine.data(), n, MPI_DOUBLE, all.data(), n, MPI_DOUBLE, 0, world);
+  if (comm->me != 0) return;
+  p = {1.0, update->dt, (double) comm->nprocs, (double) add.size(), (double) other.size()};
+  p.insert(p.end(), all.begin(), all.end());
+}
+
+void FixBAOABTether::restart_apply(const double *p, bigint n)
+{
+  if (n == 0) return;
+  std::vector<RField> add, other;
+  restart_fields(add, other);
+  int nold = (int) p[2];
+  if ((n < 5) || (p[0] != 1.0) || ((int) p[3] != (int) add.size()) ||
+      ((int) p[4] != (int) other.size()) || (n != 5 + (bigint) nold * (p[3] + p[4])))
+    error->all(FLERR, "Fix baoab/tether: the restart file holds the fix state in a different layout "
+               "(written by another version of the fix)");
+  const int na = (int) add.size(), no = (int) other.size(), nb = na + no;
+  // settings the user gives explicitly stay as given
+  double keep_ke_rel = ke_rel, keep_gq = gamma_quench, keep_dtmax = dt_max, keep_dtmin = dt_min;
+  int keep_warmup = ke_rel_warmup_steps;
+  const double *blk = p + 5;
+  if (nold == comm->nprocs) {
+    const double *mine = blk + (size_t) comm->me * nb;
+    for (int k = 0; k < nb; k++) rf_set(k < na ? add[k] : other[k - na], mine[k]);
+  } else {
+    for (int k = 0; k < na; k++) {
+      double sum = 0.0;
+      for (int r = 0; r < nold; r++) sum += blk[(size_t) r * nb + k];
+      rf_set(add[k], (comm->me == 0) ? sum : 0.0);
+    }
+    for (int k = 0; k < no; k++) rf_set(other[k], blk[na + k]);
+  }
+  // ke_rel: calibrated by the warm-up (continued, or frozen: warm-up 0) unless this input gives a value
+  if (keep_warmup <= 0) {
+    ke_rel = keep_ke_rel;
+    ke_rel_warmup_steps = keep_warmup;
+  }
+  if (!gamma_quench_auto && !gamma_quench_calib) gamma_quench = keep_gq;
+  if (dt_max_user > 0.0) dt_max = keep_dtmax;
+  if (dt_min_user > 0.0) dt_min = keep_dtmin;
+  cvec_step = -1;
+  dt_restored = p[1];
 }
 
 /* ----------------------------------------------------------------------

@@ -53,8 +53,16 @@ class FixBAOABMolblock : public FixBAOABTetherBase {
   void unpack_forward_comm(int, int, double *) override;
   int pack_border(int, int *, double *) override;
   int unpack_border(int, int, double *) override;
+  int pack_restart(int, double *) override;
+  void unpack_restart(int, int) override;
+  int size_restart(int) override;
+  int maxsize_restart() override;
 
  private:
+  // restart files: the per-atom molecule state (as pack_exchange) and the global state the fix
+  // changes while it runs (one record per processor, see restart_payload())
+  void restart_payload(std::vector<double> &) const override;
+  void restart_apply(const double *, bigint) override;
   double theta;          // a molecule is stiff if a fast mode has omega*dt > theta
   int refresh_every;     // steps between force-constant refreshes
   int heff_samples;      // > 0: refresh by trajectory estimate (EMA time constant, refreshes)

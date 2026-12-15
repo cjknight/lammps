@@ -320,10 +320,13 @@ automatically for small molecules with the usual pair-style cutoffs.
 Restart, fix_modify, output, run start/stop, minimize info
 """"""""""""""""""""""""""""""""""""""""""""""""""""""""""""
 
-This fix writes the cumulative thermostat energy and the state of the
-random-number generator of every processor to :doc:`binary restart files
-<restart>`, nothing else; the force constants are measured again at the
-start of each run.  None of the :doc:`fix_modify <fix_modify>` options apply.  This fix
+This fix writes the cumulative thermostat energy, the state of the
+random-number generator of every processor, the per-atom molecule state
+(force constants, reference geometry, trajectory estimates) and the fitted
+student model to :doc:`binary restart files <restart>`.  A run restarted
+with the same fix ID, style and settings continues as the same run split
+by two :doc:`run <run>` commands.  On a different number of processors the
+thermostat noise continues with new random numbers (with a warning).  None of the :doc:`fix_modify <fix_modify>` options apply.  This fix
 computes a global vector of length 1 and a per-atom vector, which can be
 accessed by various :doc:`output commands <Howto_output>`.  The per-atom
 vector is a corrected kinetic energy of each atom (energy units) and the

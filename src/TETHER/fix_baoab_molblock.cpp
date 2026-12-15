@@ -43,6 +43,7 @@
 #include <array>
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 #include <cstring>
 #include <memory>
 #include <unordered_map>
@@ -252,6 +253,8 @@ FixBAOABMolblock::FixBAOABMolblock(LAMMPS *lmp, int narg, char **arg) :
   FixBAOABMolblock::grow_arrays(atom->nmax);
   atom->add_callback(this, Atom::GROW);
   atom->add_callback(this, Atom::BORDER);
+  restart_peratom = 1;
+  atom->add_callback(this, Atom::RESTART);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -260,6 +263,7 @@ FixBAOABMolblock::~FixBAOABMolblock()
 {
   if (copymode) return;
   atom->delete_callback(this, Atom::GROW);
+  atom->delete_callback(this, Atom::RESTART);
   atom->delete_callback(this, Atom::BORDER);
   memory->destroy(mb_state);
   memory->destroy(mb_anc);
@@ -447,6 +451,153 @@ int FixBAOABMolblock::unpack_exchange(int nlocal, double *buf)
   for (int k = 0; k < mb_ts; k++) mb_term[nlocal][k] = buf[m++];
   for (int k = 0; k < mb_tw; k++) mb_topo[nlocal][k] = (tagint) ubuf(buf[m++]).i;
   return m;
+}
+
+/* ----------------------------------------------------------------------
+   per-atom restart data: a leading count, then the pack_exchange() layout (the global record,
+   read first, restores the molecule state size of a run that detected its bonds)
+------------------------------------------------------------------------- */
+
+int FixBAOABMolblock::pack_restart(int i, double *buf)
+{
+  int m = pack_exchange(i, buf + 1);
+  buf[0] = m + 1;
+  return m + 1;
+}
+
+void FixBAOABMolblock::unpack_restart(int nlocal, int nth)
+{
+  double **extra = atom->extra;
+  int m = 0;
+  for (int i = 0; i < nth; i++) m += static_cast<int>(extra[nlocal][m]);
+  unpack_exchange(nlocal, &extra[nlocal][m + 1]);
+}
+
+int FixBAOABMolblock::size_restart(int nlocal)
+{
+  return 2 + ((mb_state[nlocal][0] != 0.0) ? mb_ss : 1) + mb_ts + mb_tw;
+}
+
+int FixBAOABMolblock::maxsize_restart()
+{
+  return 2 + mb_ss + mb_ts + mb_tw;
+}
+
+/* ----------------------------------------------------------------------
+   global restart record of one processor: scalars, then vectors (length, values). st_bin holds this
+   processor's part of the student-fit histogram (summed over processors at each fit); everything
+   else is the same on all processors. Payload: version, P, then P (length, record) pairs.
+------------------------------------------------------------------------- */
+
+static constexpr int MB_RST_NSCALAR = 17;
+
+void FixBAOABMolblock::restart_payload(std::vector<double> &p) const
+{
+  std::vector<double> r = {anh_c0, anh_cset ? 1.0 : 0.0, (double) mb_last_refresh, (double) mb_step,
+                           (double) mb_anchored, mb_wmax, (double) mb_nin, (double) mb_sized,
+                           (double) mb_nicmax, (double) mb_ss, (double) mb_ndrop, mb_wbig,
+                           (double) mb_anybig, mb_wloc, (double) st_ncls, (double) st_nfit,
+                           (double) st_since};
+  auto addv = [&r](const auto &v) {
+    r.push_back((double) v.size());
+    for (auto x : v) r.push_back((double) x);
+  };
+  addv(st_map);
+  addv(st_ang);
+  addv(st_ref);
+  addv(st_wid);
+  addv(st_bin);
+  addv(st_par);
+  addv(st_fpool);
+  int n = (int) r.size(), np = comm->nprocs;
+  std::vector<int> counts(np), displs(np);
+  MPI_Gather(&n, 1, MPI_INT, counts.data(), 1, MPI_INT, 0, world);
+  std::vector<double> all;
+  if (comm->me == 0) {
+    int tot = 0;
+    for (int k = 0; k < np; k++) {
+      displs[k] = tot;
+      tot += counts[k];
+    }
+    all.resize(tot);
+  }
+  MPI_Gatherv(r.data(), n, MPI_DOUBLE, all.data(), counts.data(), displs.data(), MPI_DOUBLE, 0, world);
+  if (comm->me != 0) return;
+  p = {1.0, (double) np};
+  for (int k = 0; k < np; k++) {
+    p.push_back((double) counts[k]);
+    p.insert(p.end(), all.begin() + displs[k], all.begin() + displs[k] + counts[k]);
+  }
+}
+
+void FixBAOABMolblock::restart_apply(const double *p, bigint n)
+{
+  if (n == 0) return;
+  if ((n < 2) || (p[0] != 1.0))
+    error->all(FLERR, "Fix baoab/molblock: the restart file holds the fix state in a different "
+               "layout (written by another version of the fix)");
+  int nold = (int) p[1];
+  std::vector<const double *> rec(nold);
+  std::vector<int> len(nold);
+  bigint k = 2;
+  for (int q = 0; q < nold; q++) {
+    len[q] = (int) p[k];
+    rec[q] = p + k + 1;
+    k += 1 + len[q];
+  }
+  if (k != n) error->all(FLERR, "Fix baoab/molblock: inconsistent state in the restart file");
+  const bool same = (nold == comm->nprocs);
+  const double *r = rec[same ? comm->me : 0];
+  if (len[same ? comm->me : 0] < MB_RST_NSCALAR)
+    error->all(FLERR, "Fix baoab/molblock: inconsistent state in the restart file");
+  int j = 0;
+  anh_c0 = r[j++];
+  anh_cset = r[j++] != 0.0;
+  mb_last_refresh = (bigint) r[j++];
+  mb_step = (bigint) r[j++];
+  mb_anchored = (int) r[j++];
+  mb_wmax = r[j++];
+  mb_nin = (int) r[j++];
+  int sized = (int) r[j++], nicmax = (int) r[j++], ss = (int) r[j++];
+  mb_ndrop = (bigint) r[j++];
+  mb_wbig = r[j++];
+  mb_anybig = (int) r[j++];
+  mb_wloc = r[j++];
+  st_ncls = (int) r[j++];
+  st_nfit = (int) r[j++];
+  st_since = (int) r[j++];
+  if (ss > mb_ss)
+    error->all(FLERR, "Fix baoab/molblock: the restart file's molecule state ({} values per atom) "
+               "does not fit this run's ({}): use the same fix settings and data", ss, mb_ss);
+  mb_sized = sized;
+  mb_nicmax = nicmax;
+  mb_ss = ss;
+  auto getv = [&r, &j](auto &v) {
+    int m = (int) r[j++];
+    v.resize(m);
+    using T = typename std::remove_reference<decltype(v)>::type::value_type;
+    for (int q = 0; q < m; q++) v[q] = (T) r[j++];
+  };
+  getv(st_map);
+  getv(st_ang);
+  getv(st_ref);
+  getv(st_wid);
+  getv(st_bin);
+  getv(st_par);
+  getv(st_fpool);
+  if (!same) {
+    // the histogram parts of all processors go to rank 0
+    if (comm->me == 0) {
+      for (int q = 1; q < nold; q++) {
+        int jj = MB_RST_NSCALAR;
+        for (int skip = 0; skip < 4; skip++) jj += 1 + (int) rec[q][jj];
+        int m = (int) rec[q][jj++];
+        for (int b = 0; b < m && b < (int) st_bin.size(); b++) st_bin[b] += rec[q][jj + b];
+      }
+    } else {
+      std::fill(st_bin.begin(), st_bin.end(), 0.0);
+    }
+  }
 }
 
 /* ----------------------------------------------------------------------
