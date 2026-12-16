@@ -170,6 +170,16 @@ same accuracy in all checks listed below as probing every 10 steps, and
 about twice the speed; a shorter memory (*heff_samples 4*) was stable but
 conserved energy slightly less well.
 
+At every refresh the fast model takes, for each bond and angle, the force
+constants averaged over all bonds (and angles) of the same pair (and
+triple) of atom types; couplings to other coordinates keep each molecule's
+own values.  A molecule's own estimate follows its recent motion, and
+switching the split between fast and slow force on it at every refresh
+does net work on the system: without the average, SPC/Fw water at a 1 fs
+timestep lost about 0.5 kT per atom per nanosecond with the thermostat
+off, while with the average (or with force constants held fixed) the
+energy was conserved.
+
 The *inner* keyword sets the number of substeps.  With the
 default of 0 the fix chooses, at every refresh, the smallest even number
 (at least 2) that keeps the fastest fast-model frequency times the substep
@@ -237,9 +247,9 @@ the force evaluation the positions are restored, and the slow force is
 transformed back with the transpose of the same filter.  This removes the
 resonance of the slow kicks with the fast vibrations that otherwise limits
 the timestep, while the slow force stays, to a good approximation, the
-gradient of a modified potential.  The force constants of the filter and of the fast model are
-averaged over all bonds (and angles) of the same pair (and triple) of atom
-types, so that the filtered frequencies and those of the fast model agree.
+gradient of a modified potential.  The filter uses the same averaged
+force constants as the fast model (see above), so that the filtered
+frequencies and those of the fast model agree.
 With *heff_samples* > 0, the force constants are estimated from second
 differences of consecutive steps of the filtered trajectory.  For water
 described by the MACE-MP-0b3 potential, *mollify yes* conserved the total

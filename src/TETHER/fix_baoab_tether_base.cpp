@@ -937,19 +937,39 @@ Pair *FixBAOABTetherBase::create_aux_pair(const std::string &name,
 }
 
 /* ----------------------------------------------------------------------
-   communication of host-side changes under KOKKOS. Device communication (the default on GPUs) packs
-   from and receives into the device copy, so the host change is pushed to the device first and the
-   result copied back to the host this fix reads. (Multi-GPU-rank runs of this fix were wrong before
-   the 2026-12 sync with upstream develop, which reworked the KOKKOS communication: ghost images of a
-   host-moved atom were not updated by the device forward communication.)
+   communication of host-side changes under KOKKOS. The fixes move atoms and read ghost positions on
+   the host, so the forward communication runs on the host too (CommKokkos with its host path for
+   this call), whatever the run's comm setting: device communication would copy x to the device and
+   back around every call, and the inner substeps of fix baoab/hrespa call this many times per step
+   (12 halo exchanges per step cost 58 ms of the 160 ms step of 2592 MACE atoms on 12 GPU tiles,
+   2026-12-15). The device copy of x is left stale and marked so: the next device user (the KOKKOS
+   pair style, or the run's own forward communication) syncs it. Comm styles other than CommKokkos
+   (tiled) keep the device round trip. The device round trip was also wrong on many ranks: hrespa
+   8 fs, 2592 MACE atoms on 12 GPU tiles drifted from the 1-tile run by 3e-3 A in 30 steps (host
+   path: 6.5e-6 A, round-off growth), although 2 ranks passed the consistency checks after the 2026-12
+   sync with upstream develop.
 ------------------------------------------------------------------------- */
 
 void FixBAOABTetherBase::host_forward_comm()
 {
 #ifdef LMP_KOKKOS
   AtomKokkos *atomKK = lmp->kokkos ? dynamic_cast<AtomKokkos *>(atom) : nullptr;
+  if (atomKK) {
+    atomKK->modified(Host, X_MASK);
+    auto *commKK = dynamic_cast<CommKokkos *>(comm);
+    if (commKK && !commKK->forward_comm_legacy) {
+      // CommKokkos picks the space by its own flag, the atom style's pack/unpack by the global one
+      const bool save_comm = commKK->forward_comm_on_host;
+      const int save_kk = lmp->kokkos->forward_comm_on_host;
+      commKK->forward_comm_on_host = true;
+      lmp->kokkos->forward_comm_on_host = 1;
+      commKK->forward_comm();
+      commKK->forward_comm_on_host = save_comm;
+      lmp->kokkos->forward_comm_on_host = save_kk;
+      return;
+    }
+  }
   const bool on_device = atomKK && !lmp->kokkos->forward_comm_legacy && !lmp->kokkos->forward_comm_on_host;
-  if (atomKK) atomKK->modified(Host, X_MASK);
   if (on_device) atomKK->sync(Device, X_MASK);
 #endif
   comm->forward_comm();

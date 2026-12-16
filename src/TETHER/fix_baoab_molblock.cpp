@@ -3120,9 +3120,12 @@ void FixBAOABMolblock::mb_prepare()
     if (heff_samples > 0) mb_reestimate();
     else mb_refresh();
   }
-  // mollify: the inner model takes the same class-averaged bond/angle force constants as the filter
-  // (a molecule's own estimate can be far off; the inner frequencies must match the filtered ones)
-  if (mb_moll && (mb_last_refresh != last)) {
+  // the inner model takes bond/angle force constants averaged over all bonds (angles) of the same atom
+  // types. A molecule's own estimate can be far off and follows its own recent motion: switching the
+  // fast/slow split on it every refresh does net work (SPC/Fw at 1 fs lost 0.5 kT/atom/ns without the
+  // average, conserved with it or with fixed force constants). With mollify, the inner frequencies must
+  // also match the filtered ones
+  if (mb_last_refresh != last) {
     if (st_map.empty()) st_setup();
     st_pool();
     for (auto &M : mbmols) {
