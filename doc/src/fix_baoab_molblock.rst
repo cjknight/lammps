@@ -326,9 +326,13 @@ random-number generator of every processor, the per-atom molecule state
 student model to :doc:`binary restart files <restart>`.  A run restarted
 with the same fix ID, style and settings continues as the same run split
 by two :doc:`run <run>` commands.  On a different number of processors the
-thermostat noise continues with new random numbers (with a warning).  None of the :doc:`fix_modify <fix_modify>` options apply.  This fix
-computes a global vector of length 1 and a per-atom vector, which can be
-accessed by various :doc:`output commands <Howto_output>`.  The per-atom
+thermostat noise continues with new random numbers (with a warning).
+None of the :doc:`fix_modify <fix_modify>` options apply.  This fix
+computes a global scalar, the cumulative energy change from the
+thermostat (as :doc:`fix baoab <fix_baoab>`; *etotal* plus this energy,
+the thermo keyword *econserve*, is conserved), a global vector of length
+1 and a per-atom vector, which can be accessed by various :doc:`output
+commands <Howto_output>`.  The per-atom
 vector is a corrected kinetic energy of each atom (energy units) and the
 global vector holds the corresponding kinetic temperature of the fix group,
 counting 3 degrees of freedom per atom.  The kinetic temperature computed

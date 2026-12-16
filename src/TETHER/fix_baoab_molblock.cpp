@@ -3381,6 +3381,7 @@ void FixBAOABMolblock::mb_initial_integrate()
   double dt = update->dt;
   double kT = force->boltz * t_target / force->mvv2e;
   double c1s = exp(-gamma_soft * dt), s1s = sqrt(kT * (-std::expm1(-2.0 * gamma_soft * dt)));
+  double de = 0.0;
 
   mb_commflag = 1;
   comm->forward_comm(this, 6);
@@ -3439,7 +3440,11 @@ void FixBAOABMolblock::mb_initial_integrate()
       if ((s == omid - 1) || (nin == 1))
         for (int a = 0; a < M.n; a++) {
           double sv = s1s / sqrt(M.m[a]);
+          double v2 = va[a][0] * va[a][0] + va[a][1] * va[a][1] + va[a][2] * va[a][2];
           for (int p = 0; p < 3; p++) va[a][p] = c1s * va[a][p] + sv * mb_gauss(M.tag[a], p);
+          // reservoir energy: counted once, by the owner of the atom
+          if (loc[a] < nlocal)
+            de += M.m[a] * (v2 - (va[a][0] * va[a][0] + va[a][1] * va[a][1] + va[a][2] * va[a][2]));
         }
     }
     for (int a = 0; a < M.n; a++) {
@@ -3459,8 +3464,11 @@ void FixBAOABMolblock::mb_initial_integrate()
     for (int k = 0; k < 3; k++) v[i][k] += dtf * f[i][k] / mi;
     for (int s = 0; s < nin; s++) {
       for (int k = 0; k < 3; k++) x[i][k] += h * v[i][k];
-      if ((s == omid - 1) || (nin == 1))
+      if ((s == omid - 1) || (nin == 1)) {
+        double v2 = v[i][0] * v[i][0] + v[i][1] * v[i][1] + v[i][2] * v[i][2];
         for (int k = 0; k < 3; k++) v[i][k] = c1s * v[i][k] + sv * mb_gauss(tag[i], k);
+        de += mi * (v2 - (v[i][0] * v[i][0] + v[i][1] * v[i][1] + v[i][2] * v[i][2]));
+      }
     }
   }
 
@@ -3494,13 +3502,16 @@ void FixBAOABMolblock::mb_initial_integrate()
         if (!(mask[i] & groupbit) || !mb_isbig(i)) continue;
         double mi = rmass ? rmass[i] : mass[type[i]];
         double sv = s1s / sqrt(mi);
-        for (int k = 0; k < 3; k++) {
-          v[i][k] += hf * mb_ft[(size_t) i * 3 + k] / mi;
-          if (ostep) v[i][k] = c1s * v[i][k] + sv * mb_gauss(tag[i], k);
+        for (int k = 0; k < 3; k++) v[i][k] += hf * mb_ft[(size_t) i * 3 + k] / mi;
+        if (ostep) {
+          double v2 = v[i][0] * v[i][0] + v[i][1] * v[i][1] + v[i][2] * v[i][2];
+          for (int k = 0; k < 3; k++) v[i][k] = c1s * v[i][k] + sv * mb_gauss(tag[i], k);
+          de += mi * (v2 - (v[i][0] * v[i][0] + v[i][1] * v[i][1] + v[i][2] * v[i][2]));
         }
       }
     }
   }
+  energy += 0.5 * force->mvv2e * de;    // O-step kinetic energy to the reservoir (ecouple)
 }
 
 /* ----------------------------------------------------------------------
@@ -3617,6 +3628,7 @@ void FixBAOABMolblock::mb_inner_lockstep()
   double dt = update->dt;
   double kT = force->boltz * t_target / force->mvv2e;
   double c1s = exp(-gamma_soft * dt), s1s = sqrt(kT * (-std::expm1(-2.0 * gamma_soft * dt)));
+  double de = 0.0;
   if (mb_anybig)
     error->all(FLERR, Error::NOLASTLINE, "Fix baoab/molblock inner_pair_style does not support "
                "large molecules yet");
@@ -3646,12 +3658,15 @@ void FixBAOABMolblock::mb_inner_lockstep()
       if (!(mask[i] & groupbit)) continue;
       double mi = rmass ? rmass[i] : mass[type[i]];
       double sv = s1s / sqrt(mi);
-      for (int k = 0; k < 3; k++) {
-        v[i][k] += hf * fin[(size_t) i * 3 + k] / mi;
-        if (ostep) v[i][k] = c1s * v[i][k] + sv * mb_gauss(tag[i], k);
+      for (int k = 0; k < 3; k++) v[i][k] += hf * fin[(size_t) i * 3 + k] / mi;
+      if (ostep) {
+        double v2 = v[i][0] * v[i][0] + v[i][1] * v[i][1] + v[i][2] * v[i][2];
+        for (int k = 0; k < 3; k++) v[i][k] = c1s * v[i][k] + sv * mb_gauss(tag[i], k);
+        de += mi * (v2 - (v[i][0] * v[i][0] + v[i][1] * v[i][1] + v[i][2] * v[i][2]));
       }
     }
   }
+  energy += 0.5 * force->mvv2e * de;    // O-step kinetic energy to the reservoir (ecouple)
 }
 
 // number of stiff internal modes of molecule M at its refresh geometry xr: the refresh Hessian

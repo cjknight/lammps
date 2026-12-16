@@ -119,6 +119,7 @@ class FixBAOABHRespa : public FixBAOABTetherBase {
   bool restored;                             // the model came from a restart file, not yet set up
 
   void setup_model();
+  int build_worlds;    // partitions that shared the last model build (1: none)
   void build_model_fd(class Pair *, std::vector<double> &, std::vector<tagint> &,
                       std::vector<tagint> &, std::vector<double> &);
   void read_model(const char *, std::vector<tagint> &, std::vector<tagint> &,

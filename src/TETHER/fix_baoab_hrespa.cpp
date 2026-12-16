@@ -27,6 +27,7 @@
 #include "safe_pointers.h"
 #include "text_file_reader.h"
 #include "tokenizer.h"
+#include "universe.h"
 #include "update.h"
 
 #include <algorithm>
@@ -48,6 +49,7 @@ FixBAOABHRespa::FixBAOABHRespa(LAMMPS *lmp, int narg, char **arg) :
     moll_active(false), moll_ec(0.0),
     student(nullptr), n_student_calls(0), n_student_calls_run0(0), nb_build(-1), nb_dmax(0.0), nb_pair(0.0), nb_e(0.0), nb_emax(0.0)
 {
+  build_worlds = 1;
   student_suffix = lmp->suffix_enable;
   int iarg = 7;
   while (iarg < narg) {
@@ -591,13 +593,17 @@ void FixBAOABHRespa::build_model_fd(Pair *p, std::vector<double> &fr, std::vecto
   };
 
   // Atoms are displaced together in groups whose members are farther apart than cut plus the
-  // range of the force response, so every force difference within cut of a displaced atom comes
-  // from that atom alone: 6 evaluations per group instead of per atom, O(N) work in large cells.
-  // Response range: twice the cutoff of the student pair style (a pair or many-body term couples
-  // atoms within its cutoff of one atom); for the teacher twice the ghost cutoff (bounds any force
-  // computed from ghost atoms, message-passing models included). One atom of each type is checked
-  // alone afterwards; on a mismatch the model is rebuilt one atom at a time.
-  double sep = cut + 2.0 * (p ? p->cutforce : comm->get_comm_cutoff());
+  // range R of the force response, so every block within cut of a displaced atom comes from that
+  // atom alone (up to the response beyond R): 6 evaluations per group instead of per atom, O(N) work
+  // in cells larger than the group spacing. The largest possible range is twice the cutoff of the
+  // student pair style (a pair or many-body term couples atoms within its cutoff of one atom), or
+  // for the teacher twice the ghost cutoff (bounds any force computed from ghost atoms, message
+  // passing models included). R is measured: one atom of each type is displaced alone first, and R
+  // is where its response falls below 1% of the largest block the model drops (beyond cut). A model
+  // that drops nothing (cut covers the whole range) keeps the full range and is exact. The atoms
+  // displaced alone then check the grouped columns; on a mismatch the model is rebuilt with the full
+  // range, and failing that one atom at a time.
+  const double range_full = 2.0 * (p ? p->cutforce : comm->get_comm_cutoff());
 
   // periodic bins of the reference positions in fractional coordinates (any box shape), at least
   // s/reach wide across, so atoms closer than s are at most reach bins apart along each axis
@@ -643,34 +649,10 @@ void FixBAOABHRespa::build_model_fd(Pair *p, std::vector<double> &fr, std::vecto
         for (int x : ax[0]) out.push_back((z * B.nb[1] + y) * B.nb[0] + x);
   };
 
-  // greedy grouping in ID order (the same on every processor: xref is replicated)
-  std::vector<std::vector<tagint>> groups;
-  {
-    Bins B;
-    make_bins(sep, 2, B);
-    std::vector<int> color(N + 1, -1), nbins;
-    std::vector<bigint> stamp;
-    for (bigint t = 1; t <= N; t++) {
-      near_bins(B, B.bin[t], nbins);
-      for (int k : nbins)
-        for (tagint u : B.list[k]) {
-          if (u >= t) break;    // lists are in ID order: only atoms already grouped
-          if (dist2((tagint) t, u) < sep * sep) stamp[color[u]] = t;
-        }
-      int c = 0;
-      while (c < (int) groups.size() && stamp[c] == t) c++;
-      if (c == (int) groups.size()) {
-        groups.emplace_back();
-        stamp.push_back(0);
-      }
-      color[t] = c;
-      groups[c].push_back((tagint) t);
-    }
-  }
-
   // atoms within cut of each owned atom
-  std::vector<std::vector<tagint>> nearj(nlocal);
-  {
+  std::vector<std::vector<tagint>> nearj;
+  auto find_near = [&]() {
+    nearj.assign(nlocal, std::vector<tagint>());
     Bins B;
     make_bins(cut, 1, B);
     std::vector<int> nbins;
@@ -680,12 +662,18 @@ void FixBAOABHRespa::build_model_fd(Pair *p, std::vector<double> &fr, std::vecto
         for (tagint t : B.list[k])
           if (dist2(tag[j], t) <= cut2) nearj[j].push_back(t);
     }
-  }
+  };
+  find_near();
 
-  // displace each group along x, y, z by +-e; entries (row ID, column ID, b, -dF_row/dx_col,b)
+  // displace each group along x, y, z by +-e; entries (row ID, column ID, b, -dF_row/dx_col,b).
+  // With prof (groups of one atom): the largest block element of every owned atom, by distance
+  // (bins of DR, [0] = beyond cut), for any distance
+  const double DR = 0.25 * force->angstrom;
+  const int NPROF = (int) ceil(range_full / DR) + 2;
   std::vector<double> fplus, fminus, loc;
   double t0 = platform::walltime();
-  auto sweep = [&](const std::vector<std::vector<tagint>> &G, std::vector<double> &out, bool log) {
+  auto sweep = [&](const std::vector<std::vector<tagint>> &G, std::vector<double> &out, bool log,
+                   std::vector<double> *prof) {
     std::vector<int> gid(N + 1, -1);
     for (size_t g = 0; g < G.size(); g++)
       for (tagint t : G[g]) gid[t] = (int) g;
@@ -714,51 +702,207 @@ void FixBAOABHRespa::build_model_fd(Pair *p, std::vector<double> &fr, std::vecto
           for (int a = 0; a < 3; a++)
             out.push_back(-(fplus[3 * j + a] - fminus[3 * j + a]) / (2.0 * e));
         }
+        if (prof) {
+          tagint t = G[g][0];
+          for (int j = 0; j < nlocal; j++) {
+            if (tag[j] == t) continue;
+            double r2 = dist2(tag[j], t), k = 0.0;
+            for (int a = 0; a < 3; a++)
+              k = MAX(k, fabs(fplus[3 * j + a] - fminus[3 * j + a]) / (2.0 * e));
+            double r = sqrt(r2);
+            int q = MIN(1 + (int) (r / DR), NPROF - 1);
+            (*prof)[q] = MAX((*prof)[q], k);
+            if (r2 > cut2) (*prof)[0] = MAX((*prof)[0], k);
+          }
+        }
       }
       if (log && (comm->me == 0) && (((g + 1) % MAX(1, G.size() / 10)) == 0))
         utils::logmesg(lmp, "  baoab/hrespa: {}/{} groups, {:.1f} s\n", g + 1, G.size(),
                        platform::walltime() - t0);
     }
   };
-  if (comm->me == 0)
-    utils::logmesg(lmp, "  baoab/hrespa: building the {} harmonic model by finite differences ({} "
-                   "force evaluations: {} atoms in {} groups displaced together, step {})\n",
-                   who, 6 * groups.size(), N, groups.size(), e);
-  sweep(groups, loc, true);
 
-  if ((bigint) groups.size() < N) {
-    // check: the first atom of each type, alone
+  // one atom of each type, displaced alone: exact columns and the response by distance
+  std::vector<std::vector<tagint>> chk;
+  {
     std::vector<int> tl(N + 1, 0), ty(N + 1, 0);
     for (int i = 0; i < nlocal; i++) tl[tag[i]] = atom->type[i];
     MPI_Allreduce(tl.data(), ty.data(), N + 1, MPI_INT, MPI_MAX, world);
-    std::vector<std::vector<tagint>> chk;
     std::vector<int> seen(atom->ntypes + 1, 0);
     for (bigint t = 1; t <= N; t++)
       if (!seen[ty[t]]) {
         seen[ty[t]] = 1;
         chk.push_back({(tagint) t});
       }
-    std::vector<double> ref;
-    sweep(chk, ref, false);
+  }
+  std::vector<double> ref, profl(NPROF, 0.0), prof(NPROF);
+  sweep(chk, ref, false, &profl);
+  MPI_Allreduce(profl.data(), prof.data(), NPROF, MPI_DOUBLE, MPI_MAX, world);
+
+  // Partitions (-partition) that all hold this same system share the build: each sweeps every
+  // nw-th group and the columns are combined over all of them. The same system: positions within
+  // 1e-6 Angstrom and the same measured response (within 1e-6 of its largest value; GPUs need not
+  // agree to the last bit). They then all take the first partition's reference positions, forces
+  // and response, so that every one makes the same groups. Partitions with different systems
+  // (replica methods, other force fields) build alone.
+  int nw = 1, iw = 0;
+  if (universe->nworlds > 1) {
+    int root = universe->root_proc[0];
+    std::vector<double> x0(xref), p0(prof);
+    double n0 = (double) N, sz[2] = {(double) x0.size(), (double) NPROF};
+    MPI_Bcast(&n0, 1, MPI_DOUBLE, root, universe->uworld);
+    MPI_Bcast(sz, 2, MPI_DOUBLE, root, universe->uworld);
+    int same = ((n0 == (double) N) && (sz[0] == (double) x0.size()) && (sz[1] == (double) NPROF)) ? 1 : 0;
+    int same_all;
+    MPI_Allreduce(&same, &same_all, 1, MPI_INT, MPI_MIN, universe->uworld);
+    if (same_all) {
+      MPI_Bcast(x0.data(), (int) x0.size(), MPI_DOUBLE, root, universe->uworld);
+      MPI_Bcast(p0.data(), NPROF, MPI_DOUBLE, root, universe->uworld);
+      double dx = 0.0, dp = 0.0, pm = 0.0;
+      for (size_t k = 0; k < x0.size(); k++) dx = MAX(dx, fabs(x0[k] - xref[k]));
+      for (int q = 0; q < NPROF; q++) {
+        dp = MAX(dp, fabs(p0[q] - prof[q]));
+        pm = MAX(pm, fabs(p0[q]));
+      }
+      same = ((dx <= 1.0e-6 * force->angstrom) && (dp <= 1.0e-6 * pm)) ? 1 : 0;
+      MPI_Allreduce(&same, &same_all, 1, MPI_INT, MPI_MIN, universe->uworld);
+      if (same_all) {
+        nw = universe->nworlds;
+        iw = universe->iworld;
+        xref.swap(x0);
+        prof.swap(p0);
+        std::vector<double> f0(fr);
+        MPI_Bcast(f0.data(), (int) f0.size(), MPI_DOUBLE, root, universe->uworld);
+        fr.swap(f0);
+        find_near();
+      }
+    }
+  }
+  build_worlds = nw;
+
+  double kmax = 0.0, kdrop = prof[0], rseen = 0.0;
+  for (int q = 1; q < NPROF; q++) {
+    kmax = MAX(kmax, prof[q]);
+    if (prof[q] > 0.0) rseen = q * DR;
+  }
+  // R: the end of the last distance bin whose response exceeds 1% of the largest dropped block; the
+  // full range if nothing is dropped or the response still exceeds that at the largest distance
+  // the cell shows
+  double range = range_full;
+  if (kdrop > 1.0e-12 * kmax) {
+    int qlast = 0;
+    for (int q = 1; q < NPROF; q++)
+      if (prof[q] > 0.01 * kdrop) qlast = q;
+    double rr = qlast * DR;
+    if (rr < rseen - DR) range = MIN(range_full, rr);
+  }
+
+  // greedy grouping in ID order (the same on every processor: xref is replicated)
+  auto make_groups = [&](double sep, std::vector<std::vector<tagint>> &groups) {
+    groups.clear();
+    Bins B;
+    make_bins(sep, 2, B);
+    std::vector<int> color(N + 1, -1), nbins;
+    std::vector<bigint> stamp;
+    for (bigint t = 1; t <= N; t++) {
+      near_bins(B, B.bin[t], nbins);
+      for (int k : nbins)
+        for (tagint u : B.list[k]) {
+          if (u >= t) break;    // lists are in ID order: only atoms already grouped
+          if (dist2((tagint) t, u) < sep * sep) stamp[color[u]] = t;
+        }
+      int c = 0;
+      while (c < (int) groups.size() && stamp[c] == t) c++;
+      if (c == (int) groups.size()) {
+        groups.emplace_back();
+        stamp.push_back(0);
+      }
+      color[t] = c;
+      groups[c].push_back((tagint) t);
+    }
+  };
+
+  // largest difference of the grouped columns from the exact ones of the atoms displaced alone,
+  // and the largest block element of those
+  auto compare = [&](const std::vector<double> &grouped, double *dg) {
     std::map<std::array<tagint, 3>, size_t> at;
-    for (size_t k = 0; k < loc.size(); k += 6)
+    for (size_t k = 0; k < grouped.size(); k += 6)
       for (auto &c : chk)
-        if ((tagint) loc[k + 1] == c[0])
-          at[{(tagint) loc[k], (tagint) loc[k + 1], (tagint) loc[k + 2]}] = k;
-    double dl[2] = {0.0, 0.0}, dg[2];
+        if ((tagint) grouped[k + 1] == c[0])
+          at[{(tagint) grouped[k], (tagint) grouped[k + 1], (tagint) grouped[k + 2]}] = k;
+    double dl[2] = {0.0, 0.0};
     for (size_t k = 0; k < ref.size(); k += 6) {
       auto it = at.find({(tagint) ref[k], (tagint) ref[k + 1], (tagint) ref[k + 2]});
       for (int a = 0; a < 3; a++) {
         dl[1] = MAX(dl[1], fabs(ref[k + 3 + a]));
-        double v = (it == at.end()) ? 0.0 : loc[it->second + 3 + a];
+        double v = (it == at.end()) ? 0.0 : grouped[it->second + 3 + a];
         dl[0] = MAX(dl[0], fabs(ref[k + 3 + a] - v));
       }
     }
     MPI_Allreduce(dl, dg, 2, MPI_DOUBLE, MPI_MAX, world);
+  };
+
+  auto sweep_groups = [&](const std::vector<std::vector<tagint>> &G, std::vector<double> &out) {
+    if (nw == 1) {
+      sweep(G, out, true, nullptr);
+      return;
+    }
+    std::vector<std::vector<tagint>> sub;
+    for (size_t g = iw; g < G.size(); g += nw) sub.push_back(G[g]);
+    std::vector<double> part;
+    sweep(sub, part, true, nullptr);
+    int n = (int) part.size(), np = universe->nprocs;
+    std::vector<int> cnt(np), dsp(np, 0);
+    MPI_Allgather(&n, 1, MPI_INT, cnt.data(), 1, MPI_INT, universe->uworld);
+    for (int q = 1; q < np; q++) dsp[q] = dsp[q - 1] + cnt[q - 1];
+    out.resize((size_t) dsp[np - 1] + cnt[np - 1]);
+    MPI_Allgatherv(part.data(), n, MPI_DOUBLE, out.data(), cnt.data(), dsp.data(), MPI_DOUBLE,
+                   universe->uworld);
+  };
+
+  std::vector<std::vector<tagint>> groups;
+  double sep = cut + range;
+  make_groups(sep, groups);
+  if (comm->me == 0) {
+    if (range < range_full)
+      utils::logmesg(lmp, "  baoab/hrespa: {} force response below 1% of the largest block beyond "
+                     "cut ({:.3g}) at {:.2f} (full range {:.2f}): groups {:.2f} apart\n", who, kdrop,
+                     range, range_full, sep);
+    utils::logmesg(lmp, "  baoab/hrespa: building the {} harmonic model by finite differences ({} "
+                   "force evaluations: {} atoms in {} groups displaced together, step {})\n",
+                   who, 6 * groups.size(), N, groups.size(), e);
+    if (nw > 1)
+      utils::logmesg(lmp, "  baoab/hrespa: the groups are shared by {} partitions holding the same "
+                     "system (this is partition {})\n", nw, iw + 1);
+  }
+  sweep_groups(groups, loc);
+
+  if ((bigint) groups.size() < N) {
+    double dg[2];
+    compare(loc, dg);
+    // a measured range is accepted if it disturbs the blocks by less than 10% of the largest one
+    // dropped; the full range must be exact
+    double tol = (range < range_full) ? 0.1 * kdrop : 1.0e-6 * dg[1];
     if (comm->me == 0)
       utils::logmesg(lmp, "  baoab/hrespa: check of {} atoms displaced alone: largest difference "
                      "{:.3g} of largest block element {:.3g}\n", chk.size(), dg[0], dg[1]);
-    if (dg[0] > 1.0e-6 * dg[1]) {
+    if ((dg[0] > tol) && (range < range_full)) {
+      if (comm->me == 0)
+        error->warning(FLERR, "Fix baoab/hrespa: atoms displaced together disturb each other's "
+                       "columns of the {} model by more than 10% of the largest block beyond cut: "
+                       "rebuilding it with the full force range {}", who, range_full);
+      sep = cut + range_full;
+      make_groups(sep, groups);
+      loc.clear();
+      sweep_groups(groups, loc);
+      if ((bigint) groups.size() < N) {
+        compare(loc, dg);
+        tol = 1.0e-6 * dg[1];
+      } else {
+        dg[0] = 0.0;
+      }
+    }
+    if (dg[0] > tol) {
       if (comm->me == 0)
         error->warning(FLERR, "Fix baoab/hrespa: atoms displaced together disturb each other's "
                        "columns of the {} model (force range beyond {}): rebuilding it one atom at "
@@ -766,7 +910,7 @@ void FixBAOABHRespa::build_model_fd(Pair *p, std::vector<double> &fr, std::vecto
       std::vector<std::vector<tagint>> single;
       for (bigint t = 1; t <= N; t++) single.push_back({(tagint) t});
       loc.clear();
-      sweep(single, loc, true);
+      sweep_groups(single, loc);
     }
   }
   if (moved)
@@ -777,13 +921,18 @@ void FixBAOABHRespa::build_model_fd(Pair *p, std::vector<double> &fr, std::vecto
   restore_charges(qsave);
   restore_accumulators(esave);
 
-  // gather every rank's columns
-  int n = (int) loc.size(), np = comm->nprocs;
-  std::vector<int> cnt(np), dsp(np, 0);
-  MPI_Allgather(&n, 1, MPI_INT, cnt.data(), 1, MPI_INT, world);
-  for (int q = 1; q < np; q++) dsp[q] = dsp[q - 1] + cnt[q - 1];
-  std::vector<double> all(dsp[np - 1] + cnt[np - 1]);
-  MPI_Allgatherv(loc.data(), n, MPI_DOUBLE, all.data(), cnt.data(), dsp.data(), MPI_DOUBLE, world);
+  // gather every rank's columns (shared builds have them all already)
+  std::vector<double> all;
+  if (nw > 1) {
+    all.swap(loc);
+  } else {
+    int n = (int) loc.size(), np = comm->nprocs;
+    std::vector<int> cnt(np), dsp(np, 0);
+    MPI_Allgather(&n, 1, MPI_INT, cnt.data(), 1, MPI_INT, world);
+    for (int q = 1; q < np; q++) dsp[q] = dsp[q - 1] + cnt[q - 1];
+    all.resize((size_t) dsp[np - 1] + cnt[np - 1]);
+    MPI_Allgatherv(loc.data(), n, MPI_DOUBLE, all.data(), cnt.data(), dsp.data(), MPI_DOUBLE, world);
+  }
 
   std::map<std::pair<tagint, tagint>, std::array<double, 9>> B;
   for (size_t k = 0; k < all.size(); k += 6) {
@@ -852,14 +1001,20 @@ void FixBAOABHRespa::finish_model(std::vector<tagint> &rows, std::vector<tagint>
       a[1] += 0.5 * (s[2] - s[6]);
       a[2] += 0.5 * (s[5] - s[7]);
     }
+    // Stop at 1e-12 of the largest block element per component (absolute): a model that already
+    // obeys the sum rule (one read from a file this fix wrote) leaves only roundoff in A, which a
+    // relative tolerance would chase until the iteration diverges
+    double kscale = 0.0;
+    for (auto &kv : S)
+      for (int q = 0; q < 9; q++) kscale = MAX(kscale, fabs(kv.second[q]));
+    double tol2 = 1.0e-24 * kscale * kscale * (double) A.size();
     std::vector<double> r(A.size()), p(A.size()), q(A.size());
     double rr = 0.0;
     for (size_t n = 0; n < A.size(); n++) {
       r[n] = p[n] = -A[n];
       rr += r[n] * r[n];
     }
-    double rr0 = rr;
-    for (int it = 0; it < 5000 && rr > 1.0e-26 * rr0; it++) {
+    for (int it = 0; it < 5000 && rr > tol2; it++) {
       std::fill(q.begin(), q.end(), 0.0);
       for (auto &kv : S) {
         tagint i = kv.first.first, j = kv.first.second;
@@ -948,7 +1103,8 @@ double FixBAOABHRespa::fastest_frequency(const HModel &m) const
 // column atom J, row-major). Blocks are re-cut, symmetrized and sum-ruled on reading.
 void FixBAOABHRespa::write_model(const char *file) const
 {
-  if (comm->me != 0) return;
+  // a build shared by partitions: the first one writes
+  if ((comm->me != 0) || ((build_worlds > 1) && (universe->iworld != 0))) return;
   SafeFilePtr fp = fopen(file, "w");
   if (!fp) error->one(FLERR, "Fix baoab/hrespa write: cannot open file {}: {}", file,
                       utils::getsyserror());
@@ -1152,13 +1308,18 @@ void FixBAOABHRespa::initial_integrate(int /*vflag*/)
   int kO = nmid / 2;
   bool o_between = (middle > 0) && (nmid % 2 == 0);
 
+  // the O step; its kinetic-energy change goes to the reservoir energy (the fix's scalar, ecouple)
   auto ostep = [&]() {
     if (gamma <= 0.0) return;
+    double de = 0.0;
     for (int i = 0; i < nlocal; i++) {
       double mi = rmass ? rmass[i] : mass[type[i]];
       double sv = s1o / sqrt(mi);
+      double v2 = v[i][0] * v[i][0] + v[i][1] * v[i][1] + v[i][2] * v[i][2];
       for (int a = 0; a < 3; a++) v[i][a] = c1o * v[i][a] + sv * random->gaussian();
+      de += mi * (v2 - (v[i][0] * v[i][0] + v[i][1] * v[i][1] + v[i][2] * v[i][2]));
     }
+    energy += 0.5 * force->mvv2e * de;
   };
 
   // the fast forces at these positions were computed at the end of the previous step (nothing

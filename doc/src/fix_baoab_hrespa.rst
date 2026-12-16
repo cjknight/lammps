@@ -91,13 +91,24 @@ run from the current configuration: :math:`\mathbf{x}_\text{ref}` and
 :math:`\mathbf{K}` is obtained by central finite differences of the forces
 (displacement *eps*, default 0.001 Angstrom).  Atoms far enough apart
 are displaced together: each group holds atoms more than *cut* plus the
-range of the force response apart (twice the pair cutoff for the
-student, twice the ghost-atom cutoff for the teacher), so 6 force
-evaluations per group give the columns of all its atoms, and in large
-cells the number of groups no longer grows with the number of atoms.
-One atom of each type is then displaced alone as a check; if its
-columns differ, a warning is printed and the model is rebuilt one atom
-at a time.  It is usually best to minimize the energy first.  Blocks of
+range of the force response apart, so 6 force evaluations per group give
+the columns of all its atoms, and in large cells the number of groups no
+longer grows with the number of atoms.  The range is measured first: one
+atom of each type is displaced alone, and the range is the distance
+beyond which the forces it causes stay below 1% of the largest block
+that the model drops (blocks beyond *cut*).  It is at most twice the
+pair cutoff for the student and twice the ghost-atom cutoff for the
+teacher, and the full range is used when the model drops nothing, so
+that the model is then exact.  The atoms displaced alone also check the
+grouped columns: if they differ by more than 10% of the largest dropped
+block (with a measured range), or at all (with the full range), a
+warning is printed and the model is rebuilt with the full range, or one
+atom at a time.  When LAMMPS runs several partitions (:doc:`-partition
+<Run_options>`) that hold the same system (positions and forces), they
+share the build: each displaces a share of the groups and all of them
+get the whole model; only the first partition writes the *write* file.
+This spreads the build of a costly force model over several GPUs.  It
+is usually best to minimize the energy first.  Blocks of
 :math:`\mathbf{K}` coupling atoms farther apart than *cut* at
 :math:`\mathbf{x}_\text{ref}` are dropped, :math:`\mathbf{K}` is made
 symmetric, and the blocks are adjusted (the off-diagonal ones by a small
